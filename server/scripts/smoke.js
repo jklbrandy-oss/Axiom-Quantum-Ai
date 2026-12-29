@@ -1,0 +1,77 @@
+// AXIOM QUANTUM AI - API smoke test.
+// Hits the running server (default http://127.0.0.1:4000) and verifies every
+// dashboard-facing route answers 200 with the expected top-level keys.
+// PAPER TRADING ONLY: this script never places live orders.
+const BASE = process.env.AXIOM_BASE_URL || `http://${process.env.HOST || '127.0.0.1'}:${process.env.PORT || 4000}`;
+
+const checks = [
+  { method: 'GET', path: '/api/health', keys: ['status', 'engine'] },
+  { method: 'GET', path: '/api/overview', keys: ['engine', 'regime', 'account', 'scanner', 'signals', 'risk'] },
+  { method: 'GET', path: '/api/scanner', keys: ['scans', 'counts', 'config'] },
+  { method: 'GET', path: '/api/market', keys: ['summary', 'tickers', 'dataSource', 'marketData'] },
+  { method: 'GET', path: '/api/signals?limit=10', keys: ['signals', 'stats'] },
+  { method: 'POST', path: '/api/signals/evaluate', body: { symbol: 'SOL' }, keys: ['symbol', 'signal', 'snapshot'] },
+  { method: 'GET', path: '/api/paper', keys: ['account', 'positions', 'orders', 'closedTrades', 'riskConfig'] },
+  { method: 'GET', path: '/api/trades?limit=5', keys: ['trades', 'count', 'total', 'stats', 'filters'] },
+  { method: 'GET', path: '/api/strategies', keys: ['strategies'] },
+  { method: 'GET', path: '/api/risk', keys: ['config', 'snapshot', 'day', 'exposure', 'entryBlockedReasons', 'tradesToday'] },
+  { method: 'GET', path: '/api/whales?limit=20', keys: ['summary', 'wallets', 'flows', 'activity'] },
+  { method: 'GET', path: '/api/backtests?limit=5', keys: ['backtests'] },
+  { method: 'GET', path: '/api/settings', keys: ['settings', 'safety', 'intelligence'] },
+  { method: 'GET', path: '/api/providers', keys: ['providers'] },
+  { method: 'GET', path: '/api/agent/manifest', keys: ['actions', 'endpoints', 'policy'] },
+  { method: 'GET', path: '/api/agent/audit', keys: ['audit'] },
+  { method: 'GET', path: '/api/new-listings', keys: ['listings', 'stats', 'window', 'rules', 'smartMoney', 'social', 'approvals', 'pending', 'decisions', 'positions', 'safety'] },
+  { method: 'GET', path: '/api/smart-money', keys: ['board', 'cohort', 'config', 'rules'] },
+  { method: 'GET', path: '/api/social', keys: ['board', 'config', 'rules'] },
+  { method: 'GET', path: '/api/approvals?limit=5', keys: ['approvals', 'stats', 'ai', 'safety'] },
+  { method: 'GET', path: '/api/desk/rules', keys: ['honeypot', 'riskPills', 'windowHours', 'entryWindow', 'maxRiskPill'] },
+];
+
+// Routes that depend on live desk data are resolved at run time.
+async function dynamicChecks() {
+  const results = [];
+  const desk = await fetch(BASE + '/api/new-listings').then((r) => r.json()).catch(() => null);
+  const rows = Array.isArray(desk?.listings) ? desk.listings : [];
+  const symbol = (rows.find((r) => r.inWindow) ?? rows[0])?.symbol;
+  if (!symbol) return results;
+  results.push({ method: 'GET', path: `/api/new-listings/${symbol}`, keys: ['symbol', 'status', 'honeypot', 'social', 'smartMoney', 'rules', 'approvals'] });
+  results.push({ method: 'POST', path: `/api/new-listings/${symbol}/review`, body: {}, keys: ['symbol', 'review', 'honeypot', 'smartMoney'] });
+  results.push({ method: 'GET', path: `/api/approvals?limit=3&symbol=${symbol}`, keys: ['approvals', 'stats'] });
+  return results;
+}
+
+async function run() {
+  let failed = 0;
+  const all = [...checks];
+  try {
+    all.push(...(await dynamicChecks()));
+  } catch {
+    /* dynamic checks are optional when the desk is not seeded yet */
+  }
+  for (const check of all) {
+    const started = Date.now();
+    try {
+      const res = await fetch(BASE + check.path, {
+        method: check.method,
+        headers: check.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: check.body ? JSON.stringify(check.body) : undefined,
+      });
+      const body = await res.json().catch(() => null);
+      const missing = check.keys.filter((k) => !body || body[k] === undefined);
+      const ok = res.ok && missing.length === 0;
+      if (!ok) failed += 1;
+      console.log(
+        `${ok ? 'PASS' : 'FAIL'} ${check.method} ${check.path} -> ${res.status} (${Date.now() - started}ms)` +
+          (missing.length ? ` missing keys: ${missing.join(', ')}` : '')
+      );
+    } catch (error) {
+      failed += 1;
+      console.log(`FAIL ${check.method} ${check.path} -> ${error.message}`);
+    }
+  }
+  console.log(failed === 0 ? '\nAll API smoke checks passed.' : `\n${failed} smoke check(s) failed.`);
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+run();

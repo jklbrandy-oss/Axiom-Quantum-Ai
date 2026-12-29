@@ -1,0 +1,25 @@
+{
+  "name": "axiom-quantum-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AXIOM QUANTUM AI - AI-powered cryptocurrency trading intelligence platform (paper trading only).",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,magenta \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "npm --workspace server run dev",
+    "dev:web": "npm --workspace web run dev",
+    "build": "npm --workspace web run build",
+    "start": "npm --workspace server run start",
+    "smoke": "node server/scripts/smoke.js"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

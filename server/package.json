@@ -1,0 +1,19 @@
+{
+  "name": "axiom-quantum-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AXIOM QUANTUM AI backend - market intelligence, signal engine and paper trading.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "smoke": "node scripts/smoke.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

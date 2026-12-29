@@ -1,0 +1,70 @@
+# Render Blueprint - AXIOM QUANTUM AI (its own Web Service).
+# PAPER TRADING ONLY: no live-order credentials are referenced anywhere here.
+#
+# Keep this service at ONE instance: the trading engine and the SSE stream
+# (/api/stream) live in-process and the SQLite database is a single file on the
+# mounted persistent disk, so horizontal scaling would fork state.
+services:
+  - type: web
+    name: axiom-quantum-ai
+    runtime: node
+    region: oregon
+    plan: starter # a Persistent Disk requires a paid instance type
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    disk:
+      name: axiom-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      # --- runtime ---------------------------------------------------------
+      - key: NODE_VERSION
+        value: 24.24.0 # node:sqlite is unflagged from 22.13+ / 23.4+
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0 # Render must reach the process - never 127.0.0.1
+      # PORT is injected by Render; the server falls back to 4000 when unset.
+      # --- persistence: keeps the paper account/state across restarts -----
+      - key: AXIOM_DATA_DIR
+        value: /var/data
+      - key: AXIOM_DB_FILE
+        value: axiom-quantum.db
+      # --- paper trading engine -------------------------------------------
+      - key: AXIOM_TICK_MS
+        value: "4000"
+      - key: AXIOM_HISTORY_BARS
+        value: "320"
+      - key: AXIOM_AUTO_TRADE
+        value: "true"
+      - key: AXIOM_STARTING_BALANCE
+        value: "100000"
+      - key: AXIOM_FEE_BPS
+        value: "10"
+      - key: AXIOM_SLIPPAGE_BPS
+        value: "5"
+      - key: AXIOM_LOG_LEVEL
+        value: info
+      # --- market data ----------------------------------------------------
+      - key: AXIOM_MARKET_DATA_PROVIDER
+        value: dexscreener # keyless public API (DEX Screener)
+      # --- AI approval layer ----------------------------------------------
+      - key: AXIOM_AI_PROVIDER
+        value: deepseek
+      - key: DEEPSEEK_MODEL
+        value: deepseek-chat
+      # --- secrets: enter in the Render dashboard, never in git -----------
+      - key: SOLANA_RPC_URL
+        sync: false
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      # Optional (no key => local heuristic reviewer / DEX Screener only):
+      # - key: AXIOM_ACCESS_TOKEN   # Axiom.trade read-only price fallback
+      #   sync: false
+      # - key: AXIOM_REFRESH_TOKEN
+      #   sync: false
+      # - key: DEXSCREENER_API_KEY  # never required, never sent
+      #   sync: false

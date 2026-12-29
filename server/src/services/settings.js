@@ -1,0 +1,205 @@
+// Settings store (JSON values in SQLite). Trading mode is hard-locked to paper.
+import { execute, queryOne } from '../db/index.js';
+import { config } from '../config/index.js';
+import { DEFAULT_RISK_CONFIG, mergeRiskConfig } from './riskManager.js';
+import { DEFAULT_HONEYPOT_FILTERS } from './honeypot.js';
+import { DEFAULT_SOCIAL_CONFIG } from './socialMonitor.js';
+import { DEFAULT_SMART_MONEY_CONFIG } from './smartMoney.js';
+import { DEFAULT_DEEPSEEK_CONFIG } from './deepSeek.js';
+
+export const DEFAULT_DESK_CONFIG = {
+  enabled: true,
+  // Entry band CENTRE in hours: entries fire only when the listing is ~4h old.
+  // The band is [windowHours*60 - entryAgeToleranceMinutes, windowHours*60 + entryAgeToleranceMinutes]
+  // = 3h55m..4h05m by default (see entryBand() in newListingDesk.js).
+  windowHours: 4,
+  entryAgeToleranceMinutes: 5, // band half-width around the centre (5m -> 235m..245m)
+  retainPastBandMinutes: 30, // keep a listing tracked/visible this long after its band closes
+  spawnEveryMinutes: 45, // cadence for simulated fresh launches (they enter the band 3h55m later)
+  maxTrackedListings: 24,
+  maxRiskPill: 20, // risk pill above this is a SKIP
+  paperAutoTrade: true, // paper-only execution toggle for the desk
+  maxNewEntriesPerTick: 1,
+  pendingTtlMinutes: 20,
+  aiRefreshMinutes: 5, // re-run the DeepSeek review when the context signature changes or TTL expires
+  reentryCooldownMinutes: 20, // do not re-enter the same symbol right after an exit
+};
+
+// Market-data provider ids accepted by the engine (runtime selectable).
+export const MARKET_DATA_PROVIDERS = ['dexscreener', 'simulated'];
+
+export function normalizeDataSource(value, fallback = config.engine.dataSource) {
+  const candidate = String(value ?? '').trim().toLowerCase();
+  if (MARKET_DATA_PROVIDERS.includes(candidate)) return candidate;
+  const fb = String(fallback ?? '').trim().toLowerCase();
+  return MARKET_DATA_PROVIDERS.includes(fb) ? fb : 'dexscreener';
+}
+
+export const DEFAULT_SETTINGS = {
+  tradingMode: 'paper', // hard locked to paper in this build
+  autoTrade: true,
+  risk: { ...DEFAULT_RISK_CONFIG },
+  scanner: { minLiquidityUsd: 5_000_000, minVolume24hUsd: 500_000, minQuantScore: 45, maxRiskLevel: 'HIGH' },
+  engine: {
+    buyThreshold: 0.35,
+    sellThreshold: -0.35,
+    minConfidence: 35,
+    autoTradeMinConfidence: 45,
+    dataSource: config.engine.dataSource, // 'dexscreener' (keyless) | 'simulated'
+    // New-listing-only entry policy: the general auto engine may only enter a
+    // symbol that is a new listing AND inside the ~4h entry band. Everything
+    // else stays monitor/exit-only (the desk is the single entry path).
+    newListingsOnly: true,
+    // On-chain Solana RPC reads (mint supply + slot) attached alongside the
+    // DEX Screener feed. Only effective when SOLANA_RPC_URL is configured.
+    solanaRpc: Boolean(config.solanaRpc.url),
+    // Axiom.trade READ-ONLY price fallback (prices only, used when DEX Screener
+    // has no live pair for a symbol). Runtime toggle; only effective when
+    // AXIOM_ACCESS_TOKEN is present in the environment.
+    axiomData: Boolean(config.axiomData.accessTokenConfigured),
+  },
+  ai: { provider: config.ai.provider, autoInsights: true },
+  day: { key: '', startEquity: 0 },
+  week: { key: '', startEquity: 0 },
+  cooldowns: {},
+  desk: { ...DEFAULT_DESK_CONFIG },
+  honeypot: { ...DEFAULT_HONEYPOT_FILTERS },
+  social: { ...DEFAULT_SOCIAL_CONFIG },
+  smartMoney: { ...DEFAULT_SMART_MONEY_CONFIG },
+  deepSeek: { ...DEFAULT_DEEPSEEK_CONFIG },
+};
+
+const EDITABLE_KEYS = ['autoTrade', 'risk', 'scanner', 'engine', 'ai', 'cooldowns', 'desk', 'honeypot', 'social', 'smartMoney', 'deepSeek'];
+
+function parse(text, fallback) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return fallback;
+  }
+}
+
+export function getSetting(key, fallback = null) {
+  const row = queryOne('SELECT value FROM settings WHERE key = ?', [key]);
+  if (!row) return fallback ?? DEFAULT_SETTINGS[key] ?? null;
+  return parse(row.value, fallback ?? DEFAULT_SETTINGS[key] ?? null);
+}
+
+export function setSetting(key, value) {
+  execute(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [key, JSON.stringify(value), Date.now()]
+  );
+  return value;
+}
+
+export function getSettings() {
+  const out = {};
+  for (const [key, def] of Object.entries(DEFAULT_SETTINGS)) out[key] = getSetting(key, def);
+  out.tradingMode = 'paper';
+  out.engine = getEngineConfig(); // merged defaults so engine.dataSource is always present + valid
+  return out;
+}
+
+export function updateSettings(patch = {}) {
+  if (patch.tradingMode && patch.tradingMode !== 'paper') {
+    const error = new Error('Live trading is not supported in AXIOM QUANTUM AI. Operating mode is locked to PAPER.');
+    error.status = 403;
+    error.code = 'LIVE_TRADING_DISABLED';
+    throw error;
+  }
+  const updated = [];
+  for (const key of EDITABLE_KEYS) {
+    if (patch[key] === undefined) continue;
+    const current = getSetting(key, DEFAULT_SETTINGS[key]);
+    let next;
+    if (key === 'risk') next = mergeRiskConfig({ ...current, ...patch.risk });
+    else if (key === 'cooldowns') next = { ...current, ...patch.cooldowns };
+    else if (typeof current === 'object' && current !== null && typeof patch[key] === 'object') next = { ...current, ...patch[key] };
+    else next = patch[key];
+    setSetting(key, next);
+    updated.push(key);
+  }
+  return { updated, settings: getSettings() };
+}
+
+export function seedDefaults() {
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    const exists = queryOne('SELECT key FROM settings WHERE key = ?', [key]);
+    if (exists) continue;
+    setSetting(key, key === 'autoTrade' ? config.engine.autoTrade : value);
+  }
+  migrateSettings();
+}
+
+// Keys added to the shipped defaults AFTER a settings row was already stored
+// (stored objects override defaults, so an old row would silently keep the old
+// behaviour for anything it already carries). This back-fills ONLY keys that
+// are missing from the stored object - a key the user has already set (for
+// example engine.newListingsOnly=false) is never overwritten. Idempotent.
+const MIGRATED_FIELDS = {
+  desk: ['entryAgeToleranceMinutes', 'retainPastBandMinutes'],
+  engine: ['newListingsOnly', 'axiomData'],
+  risk: ['minHoldBars', 'maxTradesPerDay'],
+};
+
+export function migrateSettings() {
+  const migrated = [];
+  for (const [key, fields] of Object.entries(MIGRATED_FIELDS)) {
+    const row = queryOne('SELECT value FROM settings WHERE key = ?', [key]);
+    if (!row) continue;
+    const stored = parse(row.value, null);
+    if (!stored || typeof stored !== 'object') continue;
+    const missing = fields.filter((field) => stored[field] === undefined);
+    if (!missing.length) continue;
+    const defaults = key === 'risk' ? DEFAULT_RISK_CONFIG : DEFAULT_SETTINGS[key];
+    const next = { ...stored };
+    for (const field of missing) next[field] = defaults[field];
+    setSetting(key, next);
+    migrated.push(`${key}.${missing.join('+')}`);
+  }
+  return migrated;
+}
+
+export function getScannerConfig() {
+  return { ...DEFAULT_SETTINGS.scanner, ...getSetting('scanner', DEFAULT_SETTINGS.scanner) };
+}
+
+export function getEngineConfig() {
+  const merged = { ...DEFAULT_SETTINGS.engine, ...getSetting('engine', DEFAULT_SETTINGS.engine) };
+  return {
+    ...merged,
+    dataSource: normalizeDataSource(merged.dataSource),
+    // Env gate + runtime toggle: without SOLANA_RPC_URL there is no on-chain
+    // reader, whatever the stored setting says.
+    solanaRpc: Boolean(config.solanaRpc.url) && merged.solanaRpc !== false,
+    // Same pattern for the read-only Axiom price fallback: no AXIOM_ACCESS_TOKEN
+    // -> no client, whatever the stored setting says.
+    axiomData: Boolean(config.axiomData.accessTokenConfigured) && merged.axiomData !== false,
+  };
+}
+
+export function getRiskConfig() {
+  return mergeRiskConfig(getSetting('risk', DEFAULT_RISK_CONFIG));
+}
+
+export function getDeskConfig() {
+  return { ...DEFAULT_DESK_CONFIG, ...getSetting('desk', DEFAULT_DESK_CONFIG) };
+}
+
+export function getHoneypotConfig() {
+  return { ...DEFAULT_HONEYPOT_FILTERS, ...getSetting('honeypot', DEFAULT_HONEYPOT_FILTERS) };
+}
+
+export function getSocialConfig() {
+  return { ...DEFAULT_SOCIAL_CONFIG, ...getSetting('social', DEFAULT_SOCIAL_CONFIG) };
+}
+
+export function getSmartMoneyConfig() {
+  return { ...DEFAULT_SMART_MONEY_CONFIG, ...getSetting('smartMoney', DEFAULT_SMART_MONEY_CONFIG) };
+}
+
+export function getDeepSeekConfig() {
+  return { ...DEFAULT_DEEPSEEK_CONFIG, ...getSetting('deepSeek', DEFAULT_DEEPSEEK_CONFIG) };
+}

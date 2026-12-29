@@ -1,0 +1,238 @@
+// Solana JSON-RPC reader (SOLANA_RPC_URL, e.g. Helius / Triton / QuickNode).
+//
+// A Solana RPC endpoint publishes no OHLCV or pair prices, so this reader is NOT
+// a price source: DEX Screener stays the price / liquidity / volume feed. What
+// the chain can legitimately contribute as market data is on-chain token state,
+// which is read here with ONE batched `getMultipleAccounts` (jsonParsed) call
+// per refresh for the scanner universe mints:
+//   supply, decimals, mintAuthority, freezeAuthority, isInitialized + chain slot
+//
+// SAFETY:
+// - Purely additive: callers merge these values into NEW `onChain` fields; no
+//   existing ticker field (price, liquidity, volume, marketCap, candles) is ever
+//   overwritten, so scanner scores / strategies / risk / execution are unchanged.
+// - Never throws into the engine tick: failures only update status and schedule
+//   an exponential backoff (Retry-After aware) while the caller keeps serving
+//   the keyless DEX Screener feed.
+// - The RPC credential never leaves this module in clear text: status exposes a
+//   redacted endpoint and every stored / reported error is sanitized.
+const RPC_METHOD = 'getMultipleAccounts';
+const MAX_BACKOFF_MS = 10 * 60 * 1000;
+
+// 'https://mainnet.helius-rpc.com/?api-key=abc' -> 'https://mainnet.helius-rpc.com/?api-key=***'
+export function redactUrl(url) {
+  const text = String(url ?? '');
+  if (!text) return null;
+  try {
+    const parsed = new URL(text);
+    const keys = [...parsed.searchParams.keys()];
+    const query = keys.length ? `?${keys.map((k) => `${k}=***`).join('&')}` : '';
+    return `${parsed.origin}${parsed.pathname}${query}`;
+  } catch {
+    return 'rpc-endpoint';
+  }
+}
+
+// Strip the raw endpoint and any credential-looking query value from messages.
+export function sanitizeText(text, url = '') {
+  let out = String(text ?? '');
+  const raw = String(url ?? '');
+  if (raw) out = out.split(raw).join('rpc-endpoint');
+  return out.replace(/([?&](?:api[-_]?key|token|access[-_]?token)=)[^&\s"']+/gi, '$1***');
+}
+
+// Normalise one jsonParsed mint account into the numeric shape the tickers use.
+export function parseMintAccount(entry) {
+  const info = entry?.data?.parsed?.info;
+  if (!info) return null;
+  const supply = Number(info.supply);
+  const decimals = Number(info.decimals);
+  if (!Number.isFinite(supply) || !Number.isFinite(decimals)) return null;
+  return {
+    supply,
+    decimals,
+    mintAuthority: info.mintAuthority ? String(info.mintAuthority) : null,
+    freezeAuthority: info.freezeAuthority ? String(info.freezeAuthority) : null,
+    isInitialized: info.isInitialized !== false,
+  };
+}
+
+// getMultipleAccounts result -> { slot, accounts: Map(symbol -> mint info) }.
+// `symbols` must be in the same order as the requested mint addresses.
+export function parseMintAccounts(result, symbols = []) {
+  const rawSlot = result?.context?.slot;
+  const slotNumber = Number(rawSlot);
+  const value = Array.isArray(result?.value) ? result.value : [];
+  const accounts = new Map();
+  const count = Math.min(symbols.length, value.length);
+  for (let i = 0; i < count; i += 1) {
+    const info = parseMintAccount(value[i]);
+    if (info) accounts.set(symbols[i], info);
+  }
+  return { slot: Number.isFinite(slotNumber) ? slotNumber : null, accounts };
+}
+
+export class SolanaRpcReader {
+  // mints: { SYMBOL: mintAddress } (the scanner universe; kept out of the
+  // provider module to avoid a circular import).
+  // fetchImpl / autoRefresh are injectable for offline verification.
+  constructor({
+    url,
+    mints = {},
+    refreshMs = 120_000,
+    timeoutMs = 8_000,
+    fetchImpl = globalThis.fetch,
+    autoRefresh = true,
+  } = {}) {
+    this.kind = 'solana-rpc';
+    this.dataSource = 'solana-rpc';
+    this.url = String(url ?? '').trim();
+    this.endpoint = redactUrl(this.url);
+    this.mintMap = { ...mints };
+    this.refreshMs = Math.max(30_000, Number(refreshMs) || 120_000);
+    this.timeoutMs = Math.max(2_000, Number(timeoutMs) || 8_000);
+    this.fetchImpl = fetchImpl;
+    this.autoRefresh = autoRefresh !== false;
+    this.accounts = new Map(); // symbol -> { supply, decimals, mintAuthority, freezeAuthority, slot, syncedAt }
+    this.refreshing = false;
+    this.lastAttemptAt = 0;
+    this.nextAttemptAt = 0;
+    this.failures = 0;
+    this.backoffMs = 0;
+    this.status = {
+      provider: 'solana-rpc',
+      endpoint: this.endpoint,
+      live: false,
+      ok: false,
+      requests: 0,
+      failures: 0,
+      slot: null,
+      mintTotal: Object.keys(this.mintMap).length,
+      mintResolved: 0,
+      lastAttemptAt: null,
+      lastSyncAt: null,
+      lastError: null,
+      backoffMs: 0,
+      nextAttemptAt: null,
+    };
+  }
+
+  // Fire-and-forget first read; safe to call repeatedly.
+  bootstrap() {
+    this.maybeRefresh({ force: true });
+  }
+
+  // Called from the provider tick: schedules a background refresh when due.
+  tick() {
+    this.maybeRefresh();
+  }
+
+  maybeRefresh({ force = false } = {}) {
+    if (!this.autoRefresh || this.refreshing || !this.url) return false;
+    const now = Date.now();
+    if (!force && now < this.nextAttemptAt) return false;
+    if (!force && now - this.lastAttemptAt < this.refreshMs) return false;
+    this.lastAttemptAt = now;
+    void this.refresh().catch(() => {});
+    return true;
+  }
+
+  async rpcCall(body) {
+    if (typeof this.fetchImpl !== 'function') throw new Error('fetch unavailable in this runtime');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await this.fetchImpl(this.url, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'AXIOM-QUANTUM-AI/0.1 (paper-only)',
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res || !res.ok) {
+        const error = new Error(`HTTP ${res?.status ?? 'error'}`);
+        const retryAfter = Number(res?.headers?.get?.('retry-after'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterMs = retryAfter * 1000;
+        throw error;
+      }
+      return await res.json();
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error(`timeout after ${this.timeoutMs}ms`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // One read cycle. Never throws: failures degrade status and schedule backoff.
+  async refresh() {
+    if (this.refreshing || !this.url) return this.getStatus();
+    this.refreshing = true;
+    const startedAt = Date.now();
+    this.lastAttemptAt = startedAt;
+    this.status.requests += 1;
+    this.status.lastAttemptAt = startedAt;
+    try {
+      const symbols = Object.keys(this.mintMap);
+      if (!symbols.length) throw new Error('no universe mints configured');
+      const json = await this.rpcCall({
+        jsonrpc: '2.0',
+        id: 1,
+        method: RPC_METHOD,
+        params: [symbols.map((symbol) => this.mintMap[symbol]), { encoding: 'jsonParsed', commitment: 'confirmed' }],
+      });
+      if (json?.error) {
+        throw new Error(`RPC error ${json.error.code ?? ''} ${String(json.error.message ?? '')}`.trim());
+      }
+      const { slot, accounts } = parseMintAccounts(json?.result, symbols);
+      if (accounts.size === 0) throw new Error('no mint accounts returned');
+      const syncedAt = Date.now();
+      for (const [symbol, info] of accounts) {
+        this.accounts.set(symbol, { ...info, slot, syncedAt, source: 'solana-rpc' });
+      }
+      this.status.slot = slot;
+      this.status.mintTotal = symbols.length;
+      this.status.mintResolved = accounts.size;
+      this.status.lastSyncAt = syncedAt;
+      this.status.lastError = null;
+      this.status.live = true;
+      this.status.ok = true;
+      this.failures = 0;
+      this.backoffMs = 0;
+      this.nextAttemptAt = syncedAt + this.refreshMs;
+      this.status.backoffMs = 0;
+      this.status.nextAttemptAt = this.nextAttemptAt;
+    } catch (error) {
+      this.failures += 1;
+      this.status.failures += 1;
+      this.status.lastError = sanitizeText(error?.message || error, this.url).slice(0, 200);
+      this.status.live = false;
+      this.status.ok = false;
+      const retryAfterMs = Number(error?.retryAfterMs) || 0;
+      const step = this.refreshMs * 2 ** Math.min(this.failures - 1, 5);
+      this.backoffMs = Math.min(Math.max(retryAfterMs, step, 1_000), MAX_BACKOFF_MS);
+      this.nextAttemptAt = Date.now() + this.backoffMs;
+      this.status.backoffMs = this.backoffMs;
+      this.status.nextAttemptAt = this.nextAttemptAt;
+    } finally {
+      this.refreshing = false;
+    }
+    return this.getStatus();
+  }
+
+  getMint(symbol) {
+    return this.accounts.get(symbol) ?? null;
+  }
+
+  getSupply(symbol) {
+    const info = this.accounts.get(symbol);
+    return info ? info.supply : null;
+  }
+
+  getStatus() {
+    return { ...this.status, refreshing: this.refreshing, refreshMs: this.refreshMs };
+  }
+}

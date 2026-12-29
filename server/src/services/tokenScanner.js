@@ -1,0 +1,159 @@
+// Token discovery / scanning service. Computes quant scores per token from
+// market data, technicals and whale flow, then persists the latest scan.
+import { execute, query, transaction } from '../db/index.js';
+import { getScannerConfig } from './settings.js';
+
+const clamp = (v, min = 0, max = 100) => Math.max(min, Math.min(max, v));
+export const RISK_ORDER = ['LOW', 'MEDIUM', 'HIGH', 'EXTREME'];
+
+export function liquidityScore(liquidity) {
+  const scaled = (Math.log10(Math.max(1, liquidity)) - 6) / 2.7;
+  return clamp(20 + scaled * 85);
+}
+
+export function momentumScore(change1h, change24h) {
+  return clamp(50 + change24h * 1.6 + change1h * 2.5);
+}
+
+export function volatilityScore(atrPct) {
+  if (atrPct === null || atrPct === undefined) return 50;
+  return clamp(100 - Math.max(0, (atrPct - 0.02) / 0.08) * 100);
+}
+
+export function whaleScore(flow) {
+  const net = flow?.netUsd ?? 0;
+  return clamp(50 + (net / 1_000_000) * 25);
+}
+
+export function riskLevelFor(atrPct, liquidity) {
+  if (atrPct === null || atrPct === undefined) return 'MEDIUM';
+  let level = 'LOW';
+  if (atrPct > 0.07) level = 'EXTREME';
+  else if (atrPct > 0.045) level = 'HIGH';
+  else if (atrPct > 0.028) level = 'MEDIUM';
+  if (liquidity < 3_000_000 && level !== 'EXTREME') level = 'HIGH';
+  return level;
+}
+
+export function buildScan({ ticker, snapshot, flow, config = getScannerConfig() }) {
+  const atrPct = snapshot?.atrPct ?? null;
+  const liqScore = liquidityScore(ticker.liquidity);
+  const momScore = momentumScore(ticker.change1h, ticker.change24h);
+  const volScore = volatilityScore(atrPct);
+  const whScore = whaleScore(flow);
+  const quantScore = clamp(liqScore * 0.25 + momScore * 0.3 + volScore * 0.2 + whScore * 0.25);
+  const riskLevel = riskLevelFor(atrPct, ticker.liquidity);
+  const riskOk = RISK_ORDER.indexOf(riskLevel) <= RISK_ORDER.indexOf(config.maxRiskLevel);
+  const passes =
+    quantScore >= config.minQuantScore &&
+    ticker.liquidity >= config.minLiquidityUsd &&
+    ticker.volume24h >= config.minVolume24hUsd &&
+    riskOk;
+  const status = passes ? 'QUALIFIED' : quantScore >= config.minQuantScore - 12 ? 'WATCH' : 'AVOID';
+  return {
+    symbol: ticker.symbol,
+    name: ticker.name,
+    category: ticker.category,
+    chain: ticker.chain,
+    ts: ticker.ts,
+    price: ticker.price,
+    change1h: ticker.change1h,
+    change24h: ticker.change24h,
+    volume24h: ticker.volume24h,
+    liquidity: ticker.liquidity,
+    marketCap: ticker.marketCap,
+    volatility: atrPct ?? 0,
+    rsi: snapshot?.rsi14 ?? null,
+    trend: snapshot?.trend ?? 'NEUTRAL',
+    liquidityScore: liqScore,
+    momentumScore: momScore,
+    volatilityScore: volScore,
+    whaleScore: whScore,
+    quantScore,
+    riskLevel,
+    status,
+    dataSource: ticker.dataSource ?? 'simulated',
+    data: {
+      dataSource: ticker.dataSource ?? 'simulated',
+      live: Boolean(ticker.live),
+      pairAddress: ticker.pairAddress ?? null,
+      dexId: ticker.dexId ?? null,
+      atr14: snapshot?.atr14 ?? null,
+      atrPct,
+      volumeRatio: snapshot?.volumeRatio ?? null,
+      roc12: snapshot?.roc12 ?? null,
+      roc48: snapshot?.roc48 ?? null,
+      bbPercentB: snapshot?.bbPercentB ?? null,
+      netFlowUsd: flow?.netUsd ?? 0,
+      flowBias: flow?.bias ?? 'NEUTRAL',
+      sma50: snapshot?.sma50 ?? null,
+      sma200: snapshot?.sma200 ?? null,
+      ema12: snapshot?.ema12 ?? null,
+      ema26: snapshot?.ema26 ?? null,
+    },
+  };
+}
+
+export function saveScans(scans) {
+  const now = Date.now();
+  transaction(() => {
+    for (const s of scans) {
+      execute(
+        `INSERT INTO token_scans (symbol, ts, price, change_1h, change_24h, volume_24h, liquidity, market_cap, volatility, rsi, trend,
+           liquidity_score, momentum_score, volatility_score, whale_score, quant_score, risk_level, status, data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(symbol) DO UPDATE SET ts = excluded.ts, price = excluded.price, change_1h = excluded.change_1h,
+           change_24h = excluded.change_24h, volume_24h = excluded.volume_24h, liquidity = excluded.liquidity,
+           market_cap = excluded.market_cap, volatility = excluded.volatility, rsi = excluded.rsi, trend = excluded.trend,
+           liquidity_score = excluded.liquidity_score, momentum_score = excluded.momentum_score,
+           volatility_score = excluded.volatility_score, whale_score = excluded.whale_score,
+           quant_score = excluded.quant_score, risk_level = excluded.risk_level, status = excluded.status, data = excluded.data`,
+        [
+          s.symbol, s.ts ?? now, s.price, s.change1h, s.change24h, s.volume24h, s.liquidity, s.marketCap, s.volatility, s.rsi,
+          s.trend, s.liquidityScore, s.momentumScore, s.volatilityScore, s.whaleScore, s.quantScore, s.riskLevel, s.status,
+          JSON.stringify(s.data ?? {}),
+        ]
+      );
+    }
+  });
+}
+
+export function getScans() {
+  return query('SELECT * FROM token_scans ORDER BY quant_score DESC').map(mapScan);
+}
+
+export function getScan(symbol) {
+  const rows = query('SELECT * FROM token_scans WHERE symbol = ?', [symbol]);
+  return rows.length ? mapScan(rows[0]) : null;
+}
+
+export function mapScan(row) {
+  let data = {};
+  try {
+    data = JSON.parse(row.data);
+  } catch {
+    data = {};
+  }
+  return {
+    symbol: row.symbol,
+    ts: row.ts,
+    price: row.price,
+    change1h: row.change_1h,
+    change24h: row.change_24h,
+    volume24h: row.volume_24h,
+    liquidity: row.liquidity,
+    marketCap: row.market_cap,
+    volatility: row.volatility,
+    rsi: row.rsi,
+    trend: row.trend,
+    liquidityScore: row.liquidity_score,
+    momentumScore: row.momentum_score,
+    volatilityScore: row.volatility_score,
+    whaleScore: row.whale_score,
+    quantScore: row.quant_score,
+    riskLevel: row.risk_level,
+    status: row.status,
+    dataSource: data.dataSource ?? 'simulated',
+    data,
+  };
+}

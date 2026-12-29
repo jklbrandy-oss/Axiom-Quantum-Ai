@@ -3,7 +3,9 @@ dist/
 .env
 .env.local
 *.log
-data/
+# Runtime SQLite state only (repo-root /data). Anchored with a leading slash so
+# it does NOT swallow source folders such as server/src/data/.
+/data/
 .DS_Store
 Thumbs.db
 *.tsbuildinfo

@@ -97,6 +97,7 @@ export default function SignalsPage() {
                     <th>Score</th>
                     <th className="right">Price</th>
                     <th>Regime</th>
+                    <th>Analyst</th>
                     <th>Acted</th>
                   </tr>
                 </thead>
@@ -110,6 +111,7 @@ export default function SignalsPage() {
                       <td><Meter value={Math.abs(s.score) * 100} max={100} tone={s.score > 0 ? 'green' : 'red'} /></td>
                       <td className="right mono">{fmtPrice(s.price)}</td>
                       <td className="muted small">{s.regime?.replace(/_/g, ' ') ?? '—'}</td>
+                      <td>{analystCell(s)}</td>
                       <td>{s.acted ? <Badge tone="green">YES</Badge> : <span className="dim small">no</span>}</td>
                     </tr>
                   ))}
@@ -143,6 +145,15 @@ export default function SignalsPage() {
       </div>
     </div>
   );
+}
+
+function analystCell(s: any) {
+  if (!s.aiProvider) return <span className="dim small">—</span>;
+  if (s.aiProvider === 'deepseek') {
+    const conf = s.aiConfidence === null || s.aiConfidence === undefined ? '…' : `${Math.round(s.aiConfidence)}%`;
+    return <Badge tone="purple">DS {conf}</Badge>;
+  }
+  return <Badge tone={s.aiFallback ? 'amber' : 'muted'}>{s.aiFallback ? 'heuristic fallback' : 'heuristic'}</Badge>;
 }
 
 function EvalResult({ result }: { result: any }) {
@@ -200,6 +211,16 @@ function SignalDetail({ signal }: { signal: any }) {
               <li key={i}>{r}</li>
             ))}
           </ul>
+        ) : null}
+        {signal.aiProvider ? (
+          <div className="notice-box">
+            Analyst {signal.aiProvider}
+            {signal.aiModel ? ` · ${signal.aiModel}` : ''}
+            {signal.aiDirection ? ` · ${signal.aiDirection}` : ''}
+            {signal.aiConfidence !== null && signal.aiConfidence !== undefined ? ` · ${Math.round(signal.aiConfidence)}%` : ''}
+            {signal.aiFallback ? ' · fallback' : ''}
+            {signal.aiReason ? ` — ${signal.aiReason}` : ''}
+          </div>
         ) : null}
         {signal.actionNote ? <div className="notice-box">{signal.actionNote}</div> : null}
       </div>

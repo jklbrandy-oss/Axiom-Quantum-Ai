@@ -49,6 +49,7 @@ export default function OverviewPage() {
   const top = data?.scanner?.top ?? [];
   const positions = data?.positions ?? [];
   const insights = data?.insights ?? [];
+  const intelligence = data?.intelligence ?? {};
   const tickers = data?.tickers ?? [];
   const signals = data?.signals?.latest ?? [];
   const curve = data?.equityCurve ?? [];
@@ -167,7 +168,18 @@ export default function OverviewPage() {
           )}
         </Panel>
 
-        <Panel title="AI Intelligence" actions={<Badge tone="purple">Heuristic Analyst</Badge>}>
+        <Panel
+          title="AI Intelligence"
+          actions={
+            <Badge tone={intelligence.provider === 'deepseek' ? 'purple' : intelligence.fallback ? 'amber' : 'muted'}>
+              {intelligence.provider === 'deepseek'
+                ? `DeepSeek · ${intelligence.model ?? 'deepseek-chat'}`
+                : intelligence.fallback
+                  ? `Heuristic fallback · ${intelligence.fallbackReason ?? 'DeepSeek unavailable'}`
+                  : 'Heuristic Analyst'}
+            </Badge>
+          }
+        >
           {insights.length === 0 ? (
             <Empty>Insights are generated on each engine tick.</Empty>
           ) : (
@@ -181,7 +193,7 @@ export default function OverviewPage() {
                   <p className="text">{ins.body}</p>
                   <span className="dim small">
                     {timeAgo(ins.ts)} · confidence {Math.round(ins.confidence <= 1 ? ins.confidence * 100 : ins.confidence)}%
-                    {ins.symbol ? ` · ${ins.symbol}` : ''}
+                    {ins.symbol ? ` · ${ins.symbol}` : ''} · analyst {ins.meta?.provider ?? 'heuristic'}
                   </span>
                 </div>
               ))}

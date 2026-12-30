@@ -17,7 +17,8 @@ type FieldDef = {
 
 const FIELDS: FieldDef[] = [
   { path: 'autoTrade', label: 'Auto Trade', kind: 'toggle', hint: 'Engine executes qualified signals on the paper account' },
-  { path: 'ai.autoInsights', label: 'Auto Insights', kind: 'toggle', hint: 'Generate heuristic analyst notes on every tick' },
+  { path: 'ai.provider', label: 'AI Analyst Provider', kind: 'select', options: ['deepseek', 'heuristic'], hint: 'deepseek = DeepSeek analyst (confirm-or-veto + insights) with local fallback when the key is missing · heuristic = deterministic local analyst, no external calls' },
+  { path: 'ai.autoInsights', label: 'Auto Insights', kind: 'toggle', hint: 'Generate analyst notes on every tick (DeepSeek when active, local heuristic otherwise)' },
   { path: 'engine.buyThreshold', label: 'Buy Threshold', kind: 'number', step: 0.05, hint: 'Composite score at or above → BUY bias' },
   { path: 'engine.sellThreshold', label: 'Sell Threshold', kind: 'number', step: 0.05, hint: 'Composite score at or below → SELL bias' },
   { path: 'engine.minConfidence', label: 'Min Confidence', kind: 'number', step: 1, hint: 'Below this the signal is HOLD' },
@@ -163,6 +164,9 @@ export default function SettingsPage() {
   const settings = data?.settings ?? {};
   const safety = data?.safety ?? {};
   const intelligence = data?.intelligence ?? {};
+  const analyst = data?.analyst ?? {};
+  const analystCache = analyst.cache ?? {};
+  const analystBudget = analyst.budget ?? {};
   const providers: any[] = provData?.providers ?? [];
   const actions: any[] = manifest?.actions ?? [];
   const endpoints: any[] = manifest?.endpoints ?? [];
@@ -224,12 +228,28 @@ export default function SettingsPage() {
             <dl className="kv">
               <dt>Provider</dt>
               <dd className="mono">{intelligence.provider ?? '—'}</dd>
+              <dt>Requested</dt>
+              <dd className="mono">{intelligence.requestedProvider ?? '—'}</dd>
               <dt>Model</dt>
               <dd className="mono">{intelligence.model ?? '—'}</dd>
               <dt>Mode</dt>
               <dd className="mono">{intelligence.mode ?? '—'}</dd>
+              <dt>Confirm / Veto</dt>
+              <dd className="mono">{analystCache.confirmations ?? 0} / {analystCache.vetoes ?? 0}</dd>
+              <dt>Calls last minute</dt>
+              <dd className="mono">{analystBudget.callsLastMinute ?? 0} / {analystBudget.maxCallsPerMinute ?? '—'}</dd>
+              <dt>Last verdict</dt>
+              <dd className="mono">{analystCache.lastVerdictAt ? timeAgo(analystCache.lastVerdictAt) : '—'}</dd>
+              <dt>Last error</dt>
+              <dd className="mono">{analystCache.lastError ? `${analystCache.lastErrorCode ?? 'ERROR'} · ${analystCache.lastError}` : '—'}</dd>
             </dl>
             {intelligence.note ? <div className="dim small" style={{ marginTop: 8 }}>{intelligence.note}</div> : null}
+            {intelligence.fallback && intelligence.fallbackReason ? (
+              <div className="dim small" style={{ marginTop: 4 }}>Fallback reason: {intelligence.fallbackReason}</div>
+            ) : null}
+            <div className="dim small" style={{ marginTop: 8 }}>
+              The analyst only confirms or vetoes engine entries (paper-only) and never blocks stops, trailing exits or the take-profit ladder.
+            </div>
           </Panel>
         </div>
       </div>

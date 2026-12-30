@@ -8,6 +8,10 @@ services:
   - type: web
     name: axiom-quantum-ai
     runtime: node
+    # Root Directory MUST be the repo root: this is an npm workspace monorepo
+    # (build runs in web/, start runs in server/). Setting it to "server" breaks
+    # the web build and leaves web/dist missing, so the SPA would 404.
+    rootDir: .
     region: oregon
     plan: starter # a Persistent Disk requires a paid instance type
     branch: main

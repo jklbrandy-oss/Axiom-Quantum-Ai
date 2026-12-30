@@ -5,8 +5,8 @@
 const BASE = process.env.AXIOM_BASE_URL || `http://${process.env.HOST || '127.0.0.1'}:${process.env.PORT || 4000}`;
 
 const checks = [
-  { method: 'GET', path: '/api/health', keys: ['status', 'engine'] },
-  { method: 'GET', path: '/api/overview', keys: ['engine', 'regime', 'account', 'scanner', 'signals', 'risk'] },
+  { method: 'GET', path: '/api/health', keys: ['status', 'engine', 'intelligence', 'analyst'] },
+  { method: 'GET', path: '/api/overview', keys: ['engine', 'regime', 'account', 'scanner', 'signals', 'risk', 'intelligence', 'ai'] },
   { method: 'GET', path: '/api/scanner', keys: ['scans', 'counts', 'config'] },
   { method: 'GET', path: '/api/market', keys: ['summary', 'tickers', 'dataSource', 'marketData'] },
   { method: 'GET', path: '/api/signals?limit=10', keys: ['signals', 'stats'] },
@@ -17,8 +17,10 @@ const checks = [
   { method: 'GET', path: '/api/risk', keys: ['config', 'snapshot', 'day', 'exposure', 'entryBlockedReasons', 'tradesToday'] },
   { method: 'GET', path: '/api/whales?limit=20', keys: ['summary', 'wallets', 'flows', 'activity'] },
   { method: 'GET', path: '/api/backtests?limit=5', keys: ['backtests'] },
-  { method: 'GET', path: '/api/settings', keys: ['settings', 'safety', 'intelligence'] },
-  { method: 'GET', path: '/api/providers', keys: ['providers'] },
+  { method: 'GET', path: '/api/settings', keys: ['settings', 'safety', 'intelligence', 'aiProviders', 'analyst'] },
+  { method: 'GET', path: '/api/providers', keys: ['providers', 'aiProviders', 'intelligence'] },
+  { method: 'GET', path: '/api/ai/status', keys: ['intelligence', 'analyst', 'providers', 'selected'] },
+  { method: 'GET', path: '/api/ai/decisions?limit=5', keys: ['decisions'] },
   { method: 'GET', path: '/api/agent/manifest', keys: ['actions', 'endpoints', 'policy'] },
   { method: 'GET', path: '/api/agent/audit', keys: ['audit'] },
   { method: 'GET', path: '/api/new-listings', keys: ['listings', 'stats', 'window', 'rules', 'smartMoney', 'social', 'approvals', 'pending', 'decisions', 'positions', 'safety'] },

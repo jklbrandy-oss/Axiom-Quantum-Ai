@@ -252,4 +252,40 @@ export const migrations = [
       ALTER TABLE paper_positions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}';
     `,
   },
+  {
+    version: 3,
+    name: 'ai_analyst',
+    sql: `
+      CREATE TABLE IF NOT EXISTS ai_decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        signal_id INTEGER,
+        symbol TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'heuristic',
+        model TEXT NOT NULL DEFAULT '',
+        engine_decision TEXT NOT NULL DEFAULT 'HOLD',
+        engine_confidence REAL NOT NULL DEFAULT 0,
+        engine_score REAL NOT NULL DEFAULT 0,
+        direction TEXT NOT NULL DEFAULT 'FLAT',
+        decision TEXT NOT NULL DEFAULT 'HOLD',
+        confidence REAL NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        key_risks TEXT NOT NULL DEFAULT '[]',
+        valid INTEGER NOT NULL DEFAULT 0,
+        fallback INTEGER NOT NULL DEFAULT 0,
+        applied INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        latency_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_decisions_ts ON ai_decisions (ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_ai_decisions_symbol ON ai_decisions (symbol);
+
+      ALTER TABLE signals ADD COLUMN ai_provider TEXT NOT NULL DEFAULT '';
+      ALTER TABLE signals ADD COLUMN ai_model TEXT NOT NULL DEFAULT '';
+      ALTER TABLE signals ADD COLUMN ai_direction TEXT NOT NULL DEFAULT '';
+      ALTER TABLE signals ADD COLUMN ai_confidence REAL;
+      ALTER TABLE signals ADD COLUMN ai_reason TEXT NOT NULL DEFAULT '';
+      ALTER TABLE signals ADD COLUMN ai_fallback INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];

@@ -3,6 +3,8 @@ import { Router } from 'express';
 import { config } from '../config/index.js';
 import { getEngineStatus, startEngine, stopEngine, runTick } from '../services/tradingEngine.js';
 import { recentEvents } from '../core/activity.js';
+import { describeIntelligence } from '../services/aiIntelligence.js';
+import { getAnalystStatus } from '../services/aiAnalyst.js';
 import { wrap, int } from './helpers.js';
 
 const router = Router();
@@ -26,6 +28,10 @@ router.get(
       // running on ephemeral storage - visible here instead of silent.
       storage: { dataDir: config.storage.dataDir, fallback: config.storage.fallback },
       engine: getEngineStatus(),
+      // Effective AI intelligence provider (deepseek | heuristic) + why, so a
+      // deploy can be verified without opening the dashboard.
+      intelligence: describeIntelligence(),
+      analyst: getAnalystStatus(),
       ts: Date.now(),
     });
   })

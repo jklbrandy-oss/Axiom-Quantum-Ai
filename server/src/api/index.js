@@ -14,6 +14,7 @@ import settingsRoutes from './settings.js';
 import streamRoutes from './stream.js';
 import agentRoutes from './agent.js';
 import newListingRoutes from './newListings.js';
+import aiRoutes from './ai.js';
 
 const api = Router();
 
@@ -31,6 +32,7 @@ api.use(settingsRoutes);
 api.use(streamRoutes);
 api.use(agentRoutes);
 api.use(newListingRoutes);
+api.use(aiRoutes);
 
 api.use((req, res) => {
   res.status(404).json({

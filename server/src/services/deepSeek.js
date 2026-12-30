@@ -9,6 +9,7 @@
 // logged or returned by the API.
 import { execute, query, queryOne } from '../db/index.js';
 import { config } from '../config/index.js';
+import { deepseekChatJson, parseStructuredJson, deepSeekKey, deepseekModel, normalizeAiProvider, transportStatus, aiProviderStatus } from './aiProviders.js';
 
 export const DEEPSEEK_ACTIONS = ['BUY', 'SELL', 'HOLD', 'NO_TRADE'];
 
@@ -26,18 +27,42 @@ const clamp = (v, min = 0, max = 100) => Math.max(min, Math.min(max, v));
 const round1 = (v) => Math.round(v * 10) / 10;
 
 function apiKey() {
-  return process.env.DEEPSEEK_API_KEY || process.env.AXIOM_AI_API_KEY || '';
+  return deepSeekKey();
+}
+
+// Runtime general-AI provider (stored settings row `ai.provider`), read
+// directly so this module never imports services/settings.js (settings.js
+// imports DEFAULT_DEEPSEEK_CONFIG from here - importing back would be a TDZ
+// cycle). Mirrors the same precedence as getAiSettings(): stored row wins, the
+// env seed AXIOM_AI_PROVIDER is only the fallback.
+function selectedGeneralProvider() {
+  try {
+    const row = queryOne('SELECT value FROM settings WHERE key = ?', ['ai']);
+    const stored = row ? JSON.parse(row.value) : null;
+    return normalizeAiProvider(stored?.provider, config.ai.provider);
+  } catch {
+    return normalizeAiProvider(config.ai.provider);
+  }
 }
 
 export function getDeepSeekStatus() {
   const key = apiKey();
+  const generalRequested = selectedGeneralProvider();
+  const general = aiProviderStatus({ requested: generalRequested });
   return {
     provider: 'deepseek',
     configured: Boolean(key),
-    model: process.env.DEEPSEEK_MODEL || DEFAULT_DEEPSEEK_CONFIG.model,
+    model: deepseekModel(),
     mode: key ? 'live' : 'heuristic',
-    endpoint: DEFAULT_DEEPSEEK_CONFIG.endpoint,
-    generalAiProvider: config.ai.provider,
+    endpoint: config.ai.deepseek.endpoint,
+    generalAiProvider: generalRequested,
+    generalAi: {
+      requested: general.requestedProvider,
+      active: general.provider,
+      fallback: general.fallback,
+      fallbackReason: general.fallbackReason,
+    },
+    transport: transportStatus(),
     note: key
       ? 'DeepSeek API key detected in the environment - live approval enabled with heuristic fallback on error.'
       : 'No DeepSeek API key configured - deterministic local heuristic reviewer is used (BUY / SELL / HOLD / NO_TRADE).',
@@ -184,40 +209,41 @@ const SYSTEM_PROMPT =
   'Hard rules: if honeypot.passed is false the action must be NO_TRADE. If smartMoney.skip is true and position is null the action must be NO_TRADE. ' +
   'Never approve live trading - the desk is paper-only.';
 
-async function liveReview({ ctx, cfg }) {
-  const started = Date.now();
-  const res = await fetch(cfg.endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey()}` },
-    body: JSON.stringify({
-      model: cfg.model,
-      temperature: 0.1,
-      max_tokens: 320,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: JSON.stringify(ctx) },
-      ],
-    }),
-    signal: AbortSignal.timeout(cfg.timeoutMs),
-  });
-  if (!res.ok) throw new Error(`DeepSeek HTTP ${res.status}`);
-  const payload = await res.json();
-  const content = payload?.choices?.[0]?.message?.content ?? '';
-  const parsed = JSON.parse(content);
+function validateReview(parsed) {
   const action = String(parsed.action || '').toUpperCase();
   if (!DEEPSEEK_ACTIONS.includes(action)) throw new Error('DeepSeek returned an invalid action');
   const confidence = Number(parsed.confidence);
   if (!Number.isFinite(confidence)) throw new Error('DeepSeek returned an invalid confidence');
-  return finalize({
+  return {
     action,
     confidence,
     rationale: String(parsed.rationale || '').slice(0, 420),
     checks: Array.isArray(parsed.checks) ? parsed.checks.slice(0, 8).map((c) => String(c).slice(0, 140)) : [],
-    provider: 'deepseek',
+  };
+}
+
+async function liveReview({ ctx, cfg }) {
+  // Shared transport (services/aiProviders.js): JSON mode, timeout, bounded
+  // retries for 429/5xx/network, hard-fail cooldown for 401/402. Any failure
+  // throws and reviewListingTrade() degrades to heuristicReview().
+  const response = await deepseekChatJson({
+    system: SYSTEM_PROMPT,
+    user: JSON.stringify(ctx),
     model: cfg.model,
+    timeoutMs: cfg.timeoutMs,
+    maxTokens: 320,
+    label: 'desk-review',
+  });
+  const { value } = parseStructuredJson(response.content, validateReview);
+  return finalize({
+    action: value.action,
+    confidence: value.confidence,
+    rationale: value.rationale,
+    checks: value.checks,
+    provider: 'deepseek',
+    model: response.model,
     fallback: false,
-    latencyMs: Date.now() - started,
+    latencyMs: response.latencyMs,
   });
 }
 

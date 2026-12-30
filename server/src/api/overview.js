@@ -8,7 +8,8 @@ import * as paper from '../services/paperTrading.js';
 import { getRiskConfig, getSettings, getEngineConfig, getScannerConfig } from '../services/settings.js';
 import { riskSnapshot } from '../services/riskManager.js';
 import { getWhaleSummary, getAllFlows } from '../services/whaleTracker.js';
-import { getInsights, computeRegime } from '../services/aiIntelligence.js';
+import { getInsights, computeRegime, describeIntelligence, getInsightWriterStatus } from '../services/aiIntelligence.js';
+import { getAnalystStatus, listAiDecisions } from '../services/aiAnalyst.js';
 import { getStrategyConfigs } from '../services/registry.js';
 import { recentEvents } from '../core/activity.js';
 import { wrap } from './helpers.js';
@@ -65,6 +66,12 @@ router.get(
       scanner: { counts, top: scans.slice(0, 8) },
       signals: { latest: getLatestBySymbol(), recent: getSignals({ limit: 12 }), stats: getSignalStats(24) },
       insights: getInsights(6),
+      intelligence: describeIntelligence(),
+      ai: {
+        insightWriter: getInsightWriterStatus(),
+        analyst: getAnalystStatus(),
+        decisions: listAiDecisions(5),
+      },
       whales: getWhaleSummary(),
       flows: getAllFlows().slice(0, 6),
       risk: {

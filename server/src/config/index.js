@@ -34,6 +34,18 @@ const toBool = (value, fallback) => {
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
 };
 
+// AI analyst providers. "deepseek" is the external DeepSeek analyst (falls
+// back to the local heuristic on missing key / 401 / 402 / 429 / parse error),
+// "heuristic" is the deterministic local analyst with no external calls.
+export const AI_PROVIDER_IDS = ['deepseek', 'heuristic'];
+
+export function normalizeAiProvider(value, fallback = 'heuristic') {
+  const candidate = String(value ?? '').trim().toLowerCase();
+  if (AI_PROVIDER_IDS.includes(candidate)) return candidate;
+  const fb = String(fallback ?? '').trim().toLowerCase();
+  return AI_PROVIDER_IDS.includes(fb) ? fb : 'heuristic';
+}
+
 // ---------------------------------------------------------------------------
 // Data directory (where the SQLite file lives).
 // AXIOM_DATA_DIR is honoured whenever it is actually writable (a Render
@@ -176,9 +188,30 @@ export const config = {
     slippageBps: toNum(process.env.AXIOM_SLIPPAGE_BPS, 5),
   },
   ai: {
-    provider: process.env.AXIOM_AI_PROVIDER || 'heuristic',
-    model: process.env.AXIOM_AI_MODEL || 'axiom-quantum-local',
-    apiKeyConfigured: Boolean(process.env.AXIOM_AI_API_KEY),
+    // AXIOM_AI_PROVIDER only seeds the FIRST boot: the stored settings row
+    // `ai.provider` is the runtime source of truth (services/settings.js
+    // getAiSettings + services/aiIntelligence.js describeIntelligence).
+    provider: normalizeAiProvider(process.env.AXIOM_AI_PROVIDER || 'heuristic'),
+    model: process.env.AXIOM_AI_MODEL || '',
+    apiKeyConfigured: Boolean(process.env.DEEPSEEK_API_KEY || process.env.AXIOM_AI_API_KEY),
+    deepseek: {
+      model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      endpoint: process.env.DEEPSEEK_ENDPOINT || 'https://api.deepseek.com/chat/completions',
+      timeoutMs: Math.min(30000, Math.max(2000, toInt(process.env.DEEPSEEK_TIMEOUT_MS, 8000))),
+      retries: Math.min(3, Math.max(0, toInt(process.env.DEEPSEEK_MAX_RETRIES, 2))),
+      backoffMs: Math.min(3000, Math.max(100, toInt(process.env.DEEPSEEK_BACKOFF_MS, 400))),
+    },
+    // Scanner/analyst overlay (paper-only). The budget + cache keep the LLM off
+    // the hot tick path: at most maxSymbolsPerTick calls per tick, at most
+    // maxCallsPerMinute overall, one call per symbol per ttlMinutes.
+    analyst: {
+      enabled: toBool(process.env.AXIOM_ANALYST_ENABLED, true),
+      ttlMinutes: Math.min(60, Math.max(1, toInt(process.env.AXIOM_ANALYST_TTL_MINUTES, 5))),
+      minRereviewMs: 60000,
+      maxCallsPerMinute: Math.min(60, Math.max(1, toInt(process.env.AXIOM_ANALYST_MAX_CALLS_PER_MINUTE, 12))),
+      maxSymbolsPerTick: Math.min(10, Math.max(1, toInt(process.env.AXIOM_ANALYST_MAX_SYMBOLS_PER_TICK, 3))),
+      insightRefreshMinutes: Math.min(120, Math.max(1, toInt(process.env.AXIOM_INSIGHT_REFRESH_MINUTES, 5))),
+    },
   },
   // Provider registry metadata. Credentials are read from env by future
   // adapters and are never persisted in the database.
@@ -224,8 +257,17 @@ export const config = {
       id: 'ai-model',
       name: 'AI Intelligence Model',
       category: 'ai',
-      description: 'External AI market analyst (heuristic analyst used when absent).',
-      envKeys: ['AXIOM_AI_API_KEY'],
+      description: 'External AI market analyst (DeepSeek when configured, local heuristic analyst otherwise).',
+      envKeys: ['DEEPSEEK_API_KEY'],
+      envKeysAny: ['AXIOM_AI_API_KEY'],
+    },
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      category: 'ai',
+      description:
+        'DeepSeek chat-completions analyst (JSON mode) for the intelligence engine and the new-listing approval layer. Paper-only: it reviews, it never places orders.',
+      envKeys: ['DEEPSEEK_API_KEY'],
     },
   ],
 };
@@ -233,8 +275,10 @@ export const config = {
 export function providerStatus() {
   return config.providers.map((p) => {
     const envConfigured = p.envKeys.every((k) => Boolean(process.env[k]));
+    // Optional aliases (e.g. legacy AXIOM_AI_API_KEY) also satisfy the provider.
+    const aliasConfigured = Array.isArray(p.envKeysAny) && p.envKeysAny.some((k) => Boolean(process.env[k]));
     // Keyless providers (DEX Screener) are ready without any credential.
-    const configured = Boolean(p.keyless) || envConfigured;
+    const configured = Boolean(p.keyless) || envConfigured || aliasConfigured;
     return {
       id: p.id,
       name: p.name,

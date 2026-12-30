@@ -9,7 +9,7 @@ import { getProvider, getEngineStatus, getEngineRegime, runTick } from '../servi
 import { getScans } from '../services/tokenScanner.js';
 import { getLatestBySymbol, getSignalStats } from '../services/signalStore.js';
 import { getAccountSummary } from '../services/paperTrading.js';
-import { getInsights } from '../services/aiIntelligence.js';
+import { getInsights, describeIntelligence } from '../services/aiIntelligence.js';
 import { getWhaleSummary } from '../services/whaleTracker.js';
 import { runBacktest } from '../services/backtester.js';
 import { getRiskConfig } from '../services/settings.js';
@@ -75,6 +75,9 @@ router.get(
         { method: 'POST', path: '/api/agent/act', description: 'Run a whitelisted action. Body: { action, params, actor }.' },
         { method: 'GET', path: '/api/overview', description: 'Full dashboard payload.' },
         { method: 'GET', path: '/api/trades', description: 'Closed paper trade history (round trips, newest first). Query: limit=50&offset=0&result=all|wins|losses&range=24h|7d|30d|all&symbol=&strategy=.' },
+        { method: 'GET', path: '/api/ai/status', description: 'Effective AI intelligence provider (deepseek | heuristic), analyst counters and budget.' },
+        { method: 'GET', path: '/api/ai/decisions', description: 'DeepSeek analyst verdict audit log. Query: limit=50&symbol=.' },
+        { method: 'POST', path: '/api/ai/analyze', description: 'On-demand DeepSeek review of one symbol with the current engine signal. Read-only: never opens, closes or sizes a position.' },
       ],
       events: { stream: '/api/stream', types: ['tick', 'trade', 'signal', 'insight', 'event'] },
     });
@@ -90,6 +93,7 @@ router.get(
       ts: Date.now(),
       paperOnly: true,
       engine: getEngineStatus(),
+      intelligence: describeIntelligence(),
       regime: getEngineRegime(),
       market: provider.getMarketSummary(),
       tickers: provider.getTickers().map((t) => ({ symbol: t.symbol, price: t.price, change24hPct: t.change24h })),

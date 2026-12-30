@@ -16,6 +16,14 @@ export function mapSignal(row) {
     reasons: safeParse(row.reasons, []),
     acted: Boolean(row.acted),
     actionNote: row.action_note,
+    // DeepSeek analyst layer (empty/null on HOLD rows, and on rows written
+    // before migration v3). provider is 'heuristic' when the local analyst won.
+    aiProvider: row.ai_provider || '',
+    aiModel: row.ai_model || '',
+    aiDirection: row.ai_direction || '',
+    aiConfidence: row.ai_confidence === null || row.ai_confidence === undefined ? null : row.ai_confidence,
+    aiReason: row.ai_reason || '',
+    aiFallback: Boolean(row.ai_fallback),
   };
 }
 

@@ -1,6 +1,6 @@
 // Settings store (JSON values in SQLite). Trading mode is hard-locked to paper.
 import { execute, queryOne } from '../db/index.js';
-import { config } from '../config/index.js';
+import { config, AI_PROVIDER_IDS, normalizeAiProvider } from '../config/index.js';
 import { DEFAULT_RISK_CONFIG, mergeRiskConfig } from './riskManager.js';
 import { DEFAULT_HONEYPOT_FILTERS } from './honeypot.js';
 import { DEFAULT_SOCIAL_CONFIG } from './socialMonitor.js';
@@ -99,7 +99,29 @@ export function getSettings() {
   for (const [key, def] of Object.entries(DEFAULT_SETTINGS)) out[key] = getSetting(key, def);
   out.tradingMode = 'paper';
   out.engine = getEngineConfig(); // merged defaults so engine.dataSource is always present + valid
+  out.ai = getAiSettings(); // normalised: provider is always deepseek | heuristic
   return out;
+}
+
+function validateAiPatch(patch) {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    const error = new Error('ai settings must be an object, for example { "provider": "deepseek" }.');
+    error.status = 400;
+    error.code = 'INVALID_AI_SETTINGS';
+    throw error;
+  }
+  if (patch.provider !== undefined && !AI_PROVIDER_IDS.includes(String(patch.provider).trim().toLowerCase())) {
+    const error = new Error(`Unknown AI provider "${patch.provider}". Allowed providers: ${AI_PROVIDER_IDS.join(', ')}.`);
+    error.status = 400;
+    error.code = 'INVALID_AI_PROVIDER';
+    throw error;
+  }
+  if (patch.autoInsights !== undefined && typeof patch.autoInsights !== 'boolean') {
+    const error = new Error('ai.autoInsights must be a boolean.');
+    error.status = 400;
+    error.code = 'INVALID_AI_SETTINGS';
+    throw error;
+  }
 }
 
 export function updateSettings(patch = {}) {
@@ -109,6 +131,9 @@ export function updateSettings(patch = {}) {
     error.code = 'LIVE_TRADING_DISABLED';
     throw error;
   }
+  // Validate before writing anything so a bad AI provider can never leave a
+  // half-applied patch behind.
+  if (patch.ai !== undefined) validateAiPatch(patch.ai);
   const updated = [];
   for (const key of EDITABLE_KEYS) {
     if (patch[key] === undefined) continue;
@@ -116,7 +141,10 @@ export function updateSettings(patch = {}) {
     let next;
     if (key === 'risk') next = mergeRiskConfig({ ...current, ...patch.risk });
     else if (key === 'cooldowns') next = { ...current, ...patch.cooldowns };
-    else if (typeof current === 'object' && current !== null && typeof patch[key] === 'object') next = { ...current, ...patch[key] };
+    else if (key === 'ai') {
+      next = { ...current, ...patch.ai };
+      if (patch.ai.provider !== undefined) next.provider = String(patch.ai.provider).trim().toLowerCase();
+    } else if (typeof current === 'object' && current !== null && typeof patch[key] === 'object') next = { ...current, ...patch[key] };
     else next = patch[key];
     setSetting(key, next);
     updated.push(key);
@@ -203,3 +231,16 @@ export function getSmartMoneyConfig() {
 export function getDeepSeekConfig() {
   return { ...DEFAULT_DEEPSEEK_CONFIG, ...getSetting('deepSeek', DEFAULT_DEEPSEEK_CONFIG) };
 }
+
+// Runtime AI provider selection. The stored settings row wins; the env value
+// (AXIOM_AI_PROVIDER) only seeds the default row on first boot. Unknown stored
+// values degrade to the env/default provider instead of throwing.
+export function getAiSettings() {
+  const merged = { ...DEFAULT_SETTINGS.ai, ...getSetting('ai', DEFAULT_SETTINGS.ai) };
+  return {
+    ...merged,
+    provider: normalizeAiProvider(merged.provider, config.ai.provider),
+    autoInsights: merged.autoInsights !== false,
+  };
+}
+

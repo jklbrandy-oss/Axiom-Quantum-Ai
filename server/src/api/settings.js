@@ -4,6 +4,8 @@ import { config } from '../config/index.js';
 import { getSettings, updateSettings } from '../services/settings.js';
 import { getProviders } from '../services/registry.js';
 import { describeIntelligence } from '../services/aiIntelligence.js';
+import { getAnalystStatus } from '../services/aiAnalyst.js';
+import { listAiProviders } from '../services/aiProviders.js';
 import { logEvent } from '../core/activity.js';
 import { wrap } from './helpers.js';
 
@@ -19,7 +21,13 @@ const safety = () => ({
 router.get(
   '/settings',
   wrap((req, res) => {
-    res.json({ settings: getSettings(), intelligence: describeIntelligence(), safety: safety() });
+    res.json({
+      settings: getSettings(),
+      intelligence: describeIntelligence(),
+      aiProviders: listAiProviders(),
+      analyst: getAnalystStatus(),
+      safety: safety(),
+    });
   })
 );
 
@@ -34,7 +42,7 @@ router.patch(
       message: `Settings updated: ${result.updated.join(', ') || 'no changes'}`,
       meta: { updated: result.updated },
     });
-    res.json({ ...result, intelligence: describeIntelligence(), safety: safety() });
+    res.json({ ...result, intelligence: describeIntelligence(), analyst: getAnalystStatus(), safety: safety() });
   })
 );
 
@@ -43,6 +51,7 @@ router.get(
   wrap((req, res) => {
     res.json({
       providers: getProviders(),
+      aiProviders: listAiProviders(),
       intelligence: describeIntelligence(),
       credentialsPolicy: 'API credentials are read from environment variables by adapters and are never stored in the database or returned by the API.',
     });

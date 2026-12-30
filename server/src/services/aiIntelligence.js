@@ -1,9 +1,21 @@
-// AI market intelligence. Ships with a local heuristic analyst (no network).
-// The module boundary is intentionally small so an external LLM provider can
-// be plugged in later (provider + API key from env, never from the database).
+// AI market intelligence. The deterministic local analyst always exists; when
+// the runtime AI provider is "deepseek" and a key is configured, the insight
+// writer calls DeepSeek (services/aiProviders.js) and falls back to the local
+// analyst on any error. Provider + API key come from env, never from the DB.
 import { execute, query, queryOne } from '../db/index.js';
 import { config } from '../config/index.js';
 import { eventBus } from '../core/eventBus.js';
+import { createLogger } from '../core/logger.js';
+import { getAiSettings } from './settings.js';
+import {
+  aiProviderStatus,
+  deepseekChatJson,
+  normalizeAiProvider,
+  parseStructuredJson,
+  transportStatus,
+} from './aiProviders.js';
+
+const log = createLogger('ai:intelligence');
 
 const KEEP_INSIGHTS = 80;
 
@@ -201,13 +213,238 @@ export function getInsights(limit = 20) {
   }));
 }
 
+// --- Runtime provider description ---------------------------------------
+
+function safeAiSettings() {
+  try {
+    return getAiSettings();
+  } catch {
+    return { provider: normalizeAiProvider(config.ai.provider), autoInsights: true };
+  }
+}
+
+function intelligenceNote(status, aiSettings) {
+  if (status.fallback) {
+    return `DeepSeek is selected (ai.provider=deepseek) but unavailable: ${status.fallbackReason}. The local heuristic analyst is deciding.`;
+  }
+  if (status.provider === 'deepseek') {
+    return 'DeepSeek analyst is active: confirm-or-veto on scanner/strategy entries, insight writer and new-listing desk reviewer. Paper-only.';
+  }
+  return aiSettings.provider === 'heuristic'
+    ? 'Local heuristic analyst is active (no external calls). Set ai.provider=deepseek in Settings to attach the external LLM analyst.'
+    : 'Local heuristic analyst is active.';
+}
+
+/**
+ * Truthful description of what is actually running right now. The stored
+ * settings row `ai.provider` wins over the AXIOM_AI_PROVIDER env seed, and a
+ * missing key / tripped circuit breaker is reported as a heuristic fallback
+ * instead of claiming an external model is live.
+ */
 export function describeIntelligence() {
+  const aiSettings = safeAiSettings();
+  const status = aiProviderStatus({ requested: aiSettings.provider });
   return {
-    provider: config.ai.provider,
-    model: config.ai.model,
-    mode: config.ai.provider === 'heuristic' ? 'heuristic-local' : 'external-configured',
-    externalConfigured: config.ai.apiKeyConfigured,
-    note: 'Heuristic analyst runs locally. External LLM providers can be attached through the provider registry.',
+    provider: status.provider,
+    requestedProvider: status.requestedProvider,
+    model: status.model,
+    mode: status.mode,
+    externalConfigured: status.externalConfigured,
+    keyConfigured: status.keyConfigured,
+    fallback: status.fallback,
+    fallbackReason: status.fallbackReason,
+    autoInsights: aiSettings.autoInsights !== false,
+    paperOnly: true,
+    note: intelligenceNote(status, aiSettings),
+    transport: transportStatus(),
+  };
+}
+
+// --- DeepSeek insight writer --------------------------------------------
+
+const INSIGHT_KINDS = ['regime', 'opportunity', 'whale', 'risk', 'performance'];
+const INSIGHT_SEVERITIES = ['info', 'warn', 'opportunity'];
+
+const INSIGHT_PROMPT = [
+  'You are the DeepSeek market-intelligence analyst for AXIOM QUANTUM AI, a PAPER-ONLY, long-only spot crypto trading simulator on Solana.',
+  'You receive one JSON context with the market regime, the ranked scanner output, whale flow, the paper account and the risk limits.',
+  'Write 2 to 4 short insights that a trader can act on.',
+  '',
+  'Reply with STRICT JSON only (no markdown, no commentary), exactly this shape:',
+  '{"insights":[{"kind":"regime"|"opportunity"|"whale"|"risk"|"performance","title":"<short headline>","body":"<1-2 sentences>","severity":"info"|"warn"|"opportunity","confidence":<0-1>,"symbol":"<TICKER or null>"}]}',
+  '',
+  'Rules:',
+  '1. Use ONLY the numbers in the context - never invent prices, scores or events.',
+  '2. The platform is paper-only and long-only: never suggest live trading, leverage, shorting, orders or threshold changes.',
+  '3. "confidence" is a number between 0 and 1.',
+  '4. Keep titles under 90 characters and bodies under 280 characters.',
+].join('\n');
+
+function asNum(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Validator for the DeepSeek insight payload (throws on any violation). */
+export function validateAiInsights(raw) {
+  const list = Array.isArray(raw?.insights) ? raw.insights : null;
+  if (!list || !list.length) throw new Error('insights[] missing or empty');
+  if (list.length > 6) throw new Error('too many insights (max 6)');
+  return list.map((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(`insight #${index} is not an object`);
+    const title = String(item.title ?? '').trim();
+    const body = String(item.body ?? '').trim();
+    if (!title) throw new Error(`insight #${index} has no title`);
+    if (!body) throw new Error(`insight #${index} has no body`);
+    const kindRaw = String(item.kind ?? '').trim().toLowerCase();
+    const sevRaw = String(item.severity ?? '').trim().toLowerCase();
+    const confidence = asNum(item.confidence);
+    return {
+      kind: INSIGHT_KINDS.includes(kindRaw) ? kindRaw : 'opportunity',
+      title: title.slice(0, 120),
+      body: body.slice(0, 420),
+      severity: INSIGHT_SEVERITIES.includes(sevRaw) ? sevRaw : 'info',
+      confidence: confidence === null ? 0.6 : Math.max(0, Math.min(1, confidence > 1 ? confidence / 100 : confidence)),
+      symbol: item.symbol ? String(item.symbol).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16) : null,
+      meta: { provider: 'deepseek' },
+    };
+  });
+}
+
+function buildInsightContext({ regime, scans, summary, account, flows, riskConfig }) {
+  const ranked = (scans || [])
+    .slice()
+    .sort((a, b) => (b.quantScore || 0) - (a.quantScore || 0))
+    .slice(0, 8)
+    .map((s) => ({
+      symbol: s.symbol,
+      status: s.status,
+      quantScore: asNum(s.quantScore),
+      change1hPct: asNum(s.change1h),
+      change24hPct: asNum(s.change24h),
+      rsi: asNum(s.rsi),
+      trend: s.trend ?? 'NEUTRAL',
+      riskLevel: s.riskLevel ?? 'UNKNOWN',
+    }));
+  return {
+    paperOnly: true,
+    regime: {
+      code: regime?.code ?? 'CHOP',
+      label: regime?.label ?? 'Unknown',
+      confidence: asNum(regime?.confidence),
+      summary: regime?.summary ?? '',
+    },
+    market: summary ?? null,
+    account: account
+      ? {
+          equity: asNum(account.equity),
+          dayPnlPct: asNum(account.dayPnlPct),
+          winRate: asNum(account.winRate),
+          profitFactor: asNum(account.profitFactor),
+          maxDrawdownPct: asNum(account.maxDrawdownPct),
+          openPositions: account.openPositions ?? null,
+        }
+      : null,
+    riskLimits: riskConfig
+      ? {
+          maxDailyLossPct: asNum(riskConfig.maxDailyLossPct),
+          maxPositions: asNum(riskConfig.maxPositions),
+          maxPositionPct: asNum(riskConfig.maxPositionPct),
+        }
+      : null,
+    whaleFlows: (flows || []).slice(0, 6).map((f) => ({ symbol: f.symbol, bias: f.bias, netUsd: asNum(f.netUsd), txCount: f.txCount ?? 0 })),
+    scans: ranked,
+  };
+}
+
+/** Calls DeepSeek for insights. Throws AiCallError on any failure. */
+export async function generateAiInsights(input) {
+  const res = await deepseekChatJson({
+    system: INSIGHT_PROMPT,
+    user: JSON.stringify(buildInsightContext(input)),
+    maxTokens: 520,
+    temperature: 0.2,
+    label: 'insights',
+  });
+  const { value } = parseStructuredJson(res.content, validateAiInsights);
+  return {
+    insights: value.map((i) => ({ ...i, meta: { ...i.meta, model: res.model } })),
+    model: res.model,
+    latencyMs: res.latencyMs,
+  };
+}
+
+// Insight pass bookkeeping: one DeepSeek pass per refresh window unless the
+// structural context signature changes.
+const insightState = { lastPassAt: 0, lastSignature: '', inflight: false, provider: 'heuristic', model: '', lastError: null };
+
+export function insightSignature({ regime, scans, account } = {}) {
+  const codes = (scans || [])
+    .filter((s) => s.status === 'QUALIFIED')
+    .map((s) => s.symbol)
+    .sort()
+    .join(',');
+  const equityBucket = Math.round((Number(account?.equity) || 0) / 100);
+  return `${regime?.code ?? 'NA'}|${codes}|${equityBucket}|${account?.openPositions ?? 0}`;
+}
+
+/**
+ * Insight pass called from runTick (fire-and-forget). With the heuristic
+ * provider it writes the deterministic insights exactly as before; with
+ * DeepSeek it writes the model's insights and falls back to the deterministic
+ * ones on any failure, so the dashboard is never left without insights.
+ */
+export async function runInsightPass(input) {
+  const aiSettings = safeAiSettings();
+  const status = aiProviderStatus({ requested: aiSettings.provider });
+  const signature = insightSignature(input);
+  const now = Date.now();
+
+  if (status.provider !== 'deepseek') {
+    persistInsights(generateInsights(input));
+    insightState.lastPassAt = now;
+    insightState.lastSignature = signature;
+    insightState.provider = 'heuristic';
+    return { provider: 'heuristic' };
+  }
+  if (insightState.inflight) return { skipped: 'inflight' };
+  const refreshMs = config.ai.analyst.insightRefreshMinutes * 60_000;
+  if (insightState.lastPassAt && now - insightState.lastPassAt < refreshMs && insightState.lastSignature === signature) {
+    return { skipped: 'unchanged' };
+  }
+
+  insightState.inflight = true;
+  try {
+    const res = await generateAiInsights(input);
+    persistInsights(res.insights);
+    insightState.lastPassAt = Date.now();
+    insightState.lastSignature = signature;
+    insightState.provider = 'deepseek';
+    insightState.model = res.model;
+    insightState.lastError = null;
+    return { provider: 'deepseek', model: res.model, insights: res.insights.length };
+  } catch (error) {
+    const code = error?.code || 'DEEPSEEK_ERROR';
+    insightState.lastError = `${code}: ${String(error?.message || error).slice(0, 160)}`;
+    log.warn(`insights: DeepSeek failed (${code}) - deterministic insight writer used`);
+    const fallback = generateInsights(input).map((i) => ({ ...i, meta: { ...i.meta, provider: 'heuristic', fallbackFrom: code } }));
+    persistInsights(fallback);
+    insightState.lastPassAt = Date.now();
+    insightState.lastSignature = signature;
+    insightState.provider = 'heuristic';
+    return { provider: 'heuristic', fallback: true, code };
+  } finally {
+    insightState.inflight = false;
+  }
+}
+
+export function getInsightWriterStatus() {
+  return {
+    provider: insightState.provider,
+    model: insightState.model || null,
+    lastPassAt: insightState.lastPassAt || null,
+    lastError: insightState.lastError,
+    refreshMinutes: config.ai.analyst.insightRefreshMinutes,
   };
 }
 

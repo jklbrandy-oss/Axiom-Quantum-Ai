@@ -14,7 +14,8 @@ import { getSettings, getScannerConfig, getEngineConfig, getRiskConfig, getSetti
 import * as paper from './paperTrading.js';
 import * as whales from './whaleTracker.js';
 import { buildScan, saveScans } from './tokenScanner.js';
-import { computeRegime, generateInsights, persistInsights } from './aiIntelligence.js';
+import { computeRegime, runInsightPass } from './aiIntelligence.js';
+import { analystGate, markAnalystApplied, warmAnalystCache } from './aiAnalyst.js';
 import { canOpenPosition } from './riskManager.js';
 import { bootstrapDesk, deskTick, listingAgeState } from './newListingDesk.js';
 import { feedGate, noteFeedGateShadow } from './feedQuality.js';
@@ -464,17 +465,38 @@ export function runTick() {
     for (const token of p.getTokens()) categoryOf[token.symbol] = token.category;
     for (const listing of getListingCatalog()) categoryOf[listing.symbol] = listing.category;
 
-    let openSymbols = new Set(paper.getOpenPositionRows().map((r) => r.symbol));
+    const openRows = paper.getOpenPositionRows();
+    let openSymbols = new Set(openRows.map((r) => r.symbol));
+    const openBySymbol = new Map(openRows.map((r) => [r.symbol, r]));
+    const analystCandidates = [];
+    const NO_ANALYST = {
+      status: 'none',
+      effectiveConfidence: 0,
+      verdict: null,
+      note: null,
+      ai: { provider: '', model: '', direction: '', confidence: null, reason: '', fallback: false },
+    };
 
     for (const scan of scans) {
       const snapshot = snapshots.get(scan.symbol);
       if (!snapshot) continue;
       const flow = flowBySymbol.get(scan.symbol) ?? null;
       const hasPosition = openSymbols.has(scan.symbol);
+      const openPosition = openBySymbol.get(scan.symbol) ?? null;
       const signal = evaluateSignal({ configs: strategyConfigs, snapshot, flow, regime, thresholds, hasPosition });
 
       let acted = false;
       let actionNote = null;
+      // DeepSeek analyst gate: cache-read only (the LLM call happens off-tick in
+      // warmAnalystCache below) and ENTRIES ONLY - exits/stops are never gated.
+      // Pending = defer one tick; veto = no entry; confirm = min(engine, analyst).
+      // NOTE: named aiGate so the feed-quality gate below can keep its own
+      // `gate` binding without shadowing the analyst verdict.
+      const aiGate =
+        signal.decision === 'BUY' || signal.decision === 'SELL'
+          ? analystGate({ symbol: scan.symbol, signal, regime, hasPosition, now })
+          : { ...NO_ANALYST, effectiveConfidence: signal.confidence };
+      const analyst = aiGate.ai;
 
       if (signal.decision === 'BUY' && !hasPosition) {
         // New-listing-only entry policy (engine.newListingsOnly, default true):
@@ -492,8 +514,14 @@ export function runTick() {
           actionNote = `New-listing-only mode: ${scan.symbol} is ${Math.round(newListingGate.ageMinutes)}m old - outside the ${newListingGate.band.label} entry band`;
         } else if (!settings.autoTrade) {
           actionNote = 'Auto-trade disabled - signal recorded only';
-        } else if (signal.confidence < thresholds.autoTradeMinConfidence) {
-          actionNote = `Confidence ${signal.confidence} below auto-trade minimum ${thresholds.autoTradeMinConfidence}`;
+        } else if (aiGate.status === 'pending') {
+          // First tick of a new BUY candidate: the DeepSeek verdict is being
+          // fetched off-tick. Defer one tick instead of entering blind.
+          actionNote = aiGate.note;
+        } else if (aiGate.status === 'veto') {
+          actionNote = aiGate.note;
+        } else if (aiGate.effectiveConfidence < thresholds.autoTradeMinConfidence) {
+          actionNote = `Confidence ${aiGate.effectiveConfidence} below auto-trade minimum ${thresholds.autoTradeMinConfidence}${aiGate.status === 'confirm' ? ' (DeepSeek confirmed)' : ''}`;
         } else if (scan.status !== 'QUALIFIED') {
           actionNote = `Scanner status ${scan.status} - not qualified for execution`;
         } else {
@@ -542,6 +570,7 @@ export function runTick() {
               const topVote = signal.votes
                 .filter((v) => v.direction === 1 && v.confidence > 0)
                 .sort((a, b) => b.weight * b.confidence - a.weight * a.confidence)[0];
+              const aiNote = aiGate.status === 'confirm' ? ` | DeepSeek ${analyst.confidence}%` : '';
               const res = paper.openPosition({
                 symbol: scan.symbol,
                 price: scan.price,
@@ -549,16 +578,16 @@ export function runTick() {
                 prices,
                 riskConfig,
                 strategy: topVote?.id ?? 'composite',
-                confidence: signal.confidence,
+                confidence: aiGate.effectiveConfidence,
                 source: 'auto',
-                note: `${signal.decision} score ${signal.score} | ${signal.reasons[0] ?? ''}`.trim(),
+                note: `${signal.decision} score ${signal.score} | ${signal.reasons[0] ?? ''}${aiNote}`.trim(),
                 sizeScale: gate.scale,
               });
               if (res.ok) {
                 acted = true;
-                actionNote = `Opened paper LONG ${scan.symbol} @ $${res.position.entryPrice.toFixed(4)} (${topVote?.id ?? 'composite'})${gateNote}`;
+                actionNote = `Opened paper LONG ${scan.symbol} @ $${res.position.entryPrice.toFixed(4)} (${topVote?.id ?? 'composite'})${gateNote}${aiNote}`;
                 openSymbols.add(scan.symbol);
-                actions.push({ type: 'OPEN', symbol: scan.symbol, price: res.position.entryPrice, strategy: topVote?.id ?? 'composite', confidence: signal.confidence });
+                actions.push({ type: 'OPEN', symbol: scan.symbol, price: res.position.entryPrice, strategy: topVote?.id ?? 'composite', confidence: aiGate.effectiveConfidence });
               } else {
                 actionNote = `Entry skipped: ${res.reason}${gateNote}`;
               }
@@ -593,18 +622,30 @@ export function runTick() {
       }
 
       const tsNow = Date.now();
-      execute(
-        `INSERT INTO signals (ts, symbol, decision, direction, confidence, score, price, regime, votes, reasons, acted, action_note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      const signalInsert = execute(
+        `INSERT INTO signals (ts, symbol, decision, direction, confidence, score, price, regime, votes, reasons, acted, action_note,
+                              ai_provider, ai_model, ai_direction, ai_confidence, ai_reason, ai_fallback)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [tsNow, scan.symbol, signal.decision, signal.direction, signal.confidence, signal.score, scan.price, regime.code,
-          JSON.stringify(signal.votes), JSON.stringify(signal.reasons), acted ? 1 : 0, actionNote]
+          JSON.stringify(signal.votes), JSON.stringify(signal.reasons), acted ? 1 : 0, actionNote,
+          analyst.provider || '', analyst.model || '', analyst.direction || '',
+          analyst.confidence === null || analyst.confidence === undefined ? null : analyst.confidence,
+          analyst.reason ? String(analyst.reason).slice(0, 400) : '', analyst.fallback ? 1 : 0]
       );
-      decisions.push({ symbol: scan.symbol, decision: signal.decision, confidence: signal.confidence, score: signal.score, acted, note: actionNote });
+      // Audit link: record which signal consumed the cached verdict (entries only;
+      // a SELL/exit verdict is recorded on the row but never gates the exit).
+      if (aiGate.verdict && signal.decision === 'BUY' && (aiGate.status === 'confirm' || aiGate.status === 'veto')) {
+        markAnalystApplied(aiGate.verdict.id, Number(signalInsert?.lastInsertRowid) || null);
+      }
+      decisions.push({ symbol: scan.symbol, decision: signal.decision, confidence: aiGate.effectiveConfidence ?? signal.confidence, score: signal.score, acted, note: actionNote });
       if (signal.decision === 'BUY' || signal.decision === 'SELL') {
         eventBus.publish('signal', {
           symbol: scan.symbol, decision: signal.decision, confidence: signal.confidence, score: signal.score,
           price: scan.price, acted, note: actionNote, regime: regime.code,
+          ai: { provider: analyst.provider, model: analyst.model, direction: analyst.direction, confidence: analyst.confidence, status: aiGate.status },
         });
+        // DeepSeek verdicts are fetched off-tick (async, bounded, cached).
+        analystCandidates.push({ symbol: scan.symbol, scan, snapshot, flow, signal, regime, thresholds, hasPosition, position: openPosition });
       }
     }
 
@@ -616,8 +657,12 @@ export function runTick() {
     const equityPoint = paper.recordEquity(prices);
     if (settings.ai?.autoInsights !== false) {
       const freshAccount = paper.getAccountSummary(prices);
-      const insights = generateInsights({ regime, scans, summary, account: freshAccount, flows, riskConfig });
-      persistInsights(insights);
+      // Insight pass is now async + provider-aware: local heuristic (sync write,
+      // unchanged behaviour) or DeepSeek with deterministic fallback. Fire and
+      // forget so the tick loop never waits on a network call.
+      runInsightPass({ regime, scans, summary, account: freshAccount, flows, riskConfig }).catch((error) => {
+        logEvent({ level: 'warn', category: 'ai', message: `Insight pass failed: ${error.message}` });
+      });
     }
     eventBus.publish('tick', {
       tick: state.tickCount + 1,
@@ -637,6 +682,16 @@ export function runTick() {
     deskTick({ provider: p, now }).catch((error) => {
       logEvent({ level: 'error', category: 'desk', message: `Desk tick failed: ${error.message}` });
     });
+
+    // DeepSeek analyst cache warm (fire-and-forget): reviews at most
+    // maxSymbolsPerTick BUY/SELL candidates off-tick, cached for ttlMinutes so
+    // the next tick can apply a confirm-or-veto verdict. No-op unless the
+    // runtime AI provider is deepseek with a working key.
+    if (analystCandidates.length) {
+      warmAnalystCache(analystCandidates, { regime }).catch((error) => {
+        logEvent({ level: 'warn', category: 'ai', message: `Analyst cache warm failed: ${error.message}` });
+      });
+    }
 
     state.tickCount += 1;
     state.lastTickAt = now;

@@ -19,6 +19,8 @@ router.get(
       uptimeSec: Math.round((Date.now() - startedAt) / 1000),
       paperOnly: config.trading.paperOnly,
       liveTradingSupported: config.trading.liveTradingSupported,
+      // true when web/dist/index.html was present at boot (frontend built).
+      dashboard: { built: config.dashboard.built },
       engine: getEngineStatus(),
       ts: Date.now(),
     });

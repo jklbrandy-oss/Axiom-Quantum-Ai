@@ -36,6 +36,12 @@ const dataDir = process.env.AXIOM_DATA_DIR
   ? path.resolve(PROJECT_ROOT, process.env.AXIOM_DATA_DIR)
   : path.join(PROJECT_ROOT, 'data');
 
+const webDist = path.join(PROJECT_ROOT, 'web', 'dist');
+// Sampled once at boot. Surfaced as /api/health -> dashboard.built so a deploy
+// that never built the frontend (wrong Root Directory, skipped `npm run build`)
+// is visible instead of silently running API-only.
+const dashboardBuilt = fs.existsSync(path.join(webDist, 'index.html'));
+
 // Bind address. Managed hosts (Render and most container platforms) reach the
 // process over the instance network and REQUIRE 0.0.0.0, while local loopback
 // keeps the dev API off the LAN. HOST always wins when set explicitly.
@@ -53,7 +59,11 @@ export const config = {
     serverRoot: SERVER_ROOT,
     dataDir,
     dbFile: path.join(dataDir, process.env.AXIOM_DB_FILE || 'axiom-quantum.db'),
-    webDist: path.join(PROJECT_ROOT, 'web', 'dist'),
+    webDist,
+  },
+  // Built frontend presence (web/dist/index.html), fixed at boot.
+  dashboard: {
+    built: dashboardBuilt,
   },
   // ---------------------------------------------------------------------
   // SAFETY: This foundation build is paper-trading only. Live trading is

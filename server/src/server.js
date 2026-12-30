@@ -2,7 +2,6 @@
 // PAPER TRADING ONLY: this server never places live orders and holds no
 // exchange credentials. It serves the REST/SSE API and the built web dashboard.
 import express from 'express';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config/index.js';
@@ -39,7 +38,7 @@ export function createApp() {
   // Serve the built dashboard (web/dist) with SPA fallback when present.
   const distDir = config.paths.webDist;
   const indexHtml = path.join(distDir, 'index.html');
-  if (fs.existsSync(indexHtml)) {
+  if (config.dashboard.built) {
     app.use(express.static(distDir, { index: false, maxAge: '1h' }));
     app.use((req, res, next) => {
       if (req.method !== 'GET') return next();

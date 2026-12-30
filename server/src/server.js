@@ -2,6 +2,7 @@
 // PAPER TRADING ONLY: this server never places live orders and holds no
 // exchange credentials. It serves the REST/SSE API and the built web dashboard.
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config/index.js';
@@ -134,7 +135,19 @@ export function startServer() {
   return server;
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// Start only when this file is the entry point (`node server/src/server.js` from
+// the repo root, or `node src/server.js` from server/). Real paths are compared
+// so launching through a symlinked checkout still starts the server instead of
+// silently exiting after the imports.
+const realPath = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+const isDirectRun =
+  Boolean(process.argv[1]) && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url));
 if (isDirectRun) {
   startServer();
 }

@@ -9,16 +9,22 @@ services:
     name: axiom-quantum-ai
     runtime: node
     # Root Directory MUST be the repo root: this is an npm workspace monorepo
-    # (build runs in web/, start runs in server/). Setting it to "server" breaks
-    # the web build and leaves web/dist missing, so the SPA would 404.
+    # (build runs in web/ and server/, start runs the server file from here).
+    # Setting it to "server" breaks the web build and leaves web/dist missing,
+    # so the SPA would 404.
     rootDir: .
     region: oregon
     plan: starter # a Persistent Disk requires a paid instance type
     branch: main
     autoDeploy: true
     healthCheckPath: /api/health
+    # Builds BOTH workspaces: web -> web/dist/index.html, then the server
+    # preflight (server/scripts/verifyBuild.js), which fails the build if
+    # web/dist/index.html or any server entry file is missing.
     buildCommand: npm install --include=dev && npm run build
-    startCommand: npm start
+    # Run the server file directly from the repo root. No `npm start` workspace
+    # hop, so the start path cannot depend on a workspace cwd.
+    startCommand: node server/src/server.js
     disk:
       name: axiom-data
       mountPath: /var/data

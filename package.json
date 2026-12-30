@@ -12,8 +12,8 @@
     "dev": "concurrently -k -n server,web -c cyan,magenta \"npm run dev:server\" \"npm run dev:web\"",
     "dev:server": "npm --workspace server run dev",
     "dev:web": "npm --workspace web run dev",
-    "build": "npm --workspace web run build",
-    "start": "npm --workspace server run start",
+    "build": "npm --workspace web run build && npm --workspace server run build",
+    "start": "node server/src/server.js",
     "smoke": "node server/scripts/smoke.js"
   },
   "devDependencies": {

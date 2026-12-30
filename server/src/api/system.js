@@ -21,6 +21,10 @@ router.get(
       liveTradingSupported: config.trading.liveTradingSupported,
       // true when web/dist/index.html was present at boot (frontend built).
       dashboard: { built: config.dashboard.built },
+      // Where the SQLite file really lives (relative to the project). A Render
+      // deploy whose persistent disk is missing reports fallback: true and is
+      // running on ephemeral storage - visible here instead of silent.
+      storage: { dataDir: config.storage.dataDir, fallback: config.storage.fallback },
       engine: getEngineStatus(),
       ts: Date.now(),
     });

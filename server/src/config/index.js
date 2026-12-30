@@ -2,8 +2,10 @@
 // All paths resolve relative to this project only. Nothing outside the
 // AXIOM QUANTUM AI folder is read or written.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createLogger } from '../core/logger.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const SERVER_ROOT = path.resolve(here, '..', '..');
@@ -32,9 +34,56 @@ const toBool = (value, fallback) => {
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
 };
 
-const dataDir = process.env.AXIOM_DATA_DIR
-  ? path.resolve(PROJECT_ROOT, process.env.AXIOM_DATA_DIR)
-  : path.join(PROJECT_ROOT, 'data');
+// ---------------------------------------------------------------------------
+// Data directory (where the SQLite file lives).
+// AXIOM_DATA_DIR is honoured whenever it is actually writable (a Render
+// persistent disk mounted at /var/data, a temp dir in tests, ...). It is NOT
+// assumed to exist: on Render a disk is only mounted when one is attached to
+// the service (paid instance + dashboard attachment); otherwise the path is
+// absent, its parent (/var) is root-owned and the unprivileged app user gets
+// EACCES from mkdir - which used to kill the boot inside getDb().
+// So the directory is probed once here and falls back to <project>/data (the
+// dev default, writable because the deploy owns the checkout), then the OS
+// temp dir. The choice is logged and surfaced by /api/health -> storage.
+// ---------------------------------------------------------------------------
+const log = createLogger('config');
+const DEFAULT_DATA_DIR = path.join(PROJECT_ROOT, 'data');
+
+function ensureWritableDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.accessSync(dir, fs.constants.W_OK);
+}
+
+function resolveDataDir() {
+  const requested = process.env.AXIOM_DATA_DIR
+    ? path.resolve(PROJECT_ROOT, process.env.AXIOM_DATA_DIR)
+    : DEFAULT_DATA_DIR;
+  const candidates = [...new Set([requested, DEFAULT_DATA_DIR, path.join(os.tmpdir(), 'axiom-quantum-ai')])];
+  let reason = null;
+  for (const dir of candidates) {
+    try {
+      ensureWritableDir(dir);
+      return { requested, dir, reason };
+    } catch (error) {
+      reason = error?.code || error?.message || String(error);
+    }
+  }
+  // Unreachable in practice (the OS temp dir is writable). Keep the requested
+  // path so the DB layer fails loudly instead of writing somewhere unknown.
+  return { requested, dir: requested, reason };
+}
+
+const dataDirResolution = resolveDataDir();
+const dataDir = dataDirResolution.dir;
+const dataDirRel = path.relative(PROJECT_ROOT, dataDir) || '.';
+const dataDirFallback = dataDir !== dataDirResolution.requested;
+if (dataDirFallback) {
+  log.warn(
+    `AXIOM_DATA_DIR ${dataDirResolution.requested} is not writable (${dataDirResolution.reason}) - ` +
+      `using ${dataDirRel} instead. Data is ephemeral (lost on redeploy/restart) until a persistent ` +
+      `disk is attached at ${dataDirRel} or AXIOM_DATA_DIR points at a writable mount.`
+  );
+}
 
 const webDist = path.join(PROJECT_ROOT, 'web', 'dist');
 // Sampled once at boot. Surfaced as /api/health -> dashboard.built so a deploy
@@ -60,6 +109,16 @@ export const config = {
     dataDir,
     dbFile: path.join(dataDir, process.env.AXIOM_DB_FILE || 'axiom-quantum.db'),
     webDist,
+  },
+  // SQLite storage location, sampled once at boot (see resolveDataDir above).
+  // Surfaces as /api/health -> storage so a deploy that lost its persistent
+  // disk reports `fallback: true` instead of looking healthy while writing to
+  // an ephemeral folder. Paths are relative to the project root.
+  storage: {
+    dataDir: dataDirRel,
+    requestedDir: path.relative(PROJECT_ROOT, dataDirResolution.requested) || '.',
+    fallback: dataDirFallback,
+    reason: dataDirResolution.reason,
   },
   // Built frontend presence (web/dist/index.html), fixed at boot.
   dashboard: {

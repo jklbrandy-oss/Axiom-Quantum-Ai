@@ -1,5 +1,10 @@
 // SQLite access layer built on Node's native `node:sqlite` module.
-// Uses a single local database file inside this project's /data folder.
+// The database file lives in config.paths.dataDir, which honours AXIOM_DATA_DIR
+// and is proven writable at boot (config/index.js falls back to <project>/data
+// then the OS temp dir when the configured path cannot be created - e.g. a
+// Render persistent disk at /var/data that is not attached, where mkdir would
+// hit EACCES for the unprivileged app user). A missing disk therefore degrades
+// to ephemeral storage with a warning instead of crashing the start command.
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,8 +24,16 @@ function normalize(value) {
 
 export function getDb() {
   if (db) return db;
-  fs.mkdirSync(config.paths.dataDir, { recursive: true });
-  db = new DatabaseSync(config.paths.dbFile);
+  try {
+    fs.mkdirSync(config.paths.dataDir, { recursive: true });
+    db = new DatabaseSync(config.paths.dbFile);
+  } catch (error) {
+    log.error(
+      `Cannot open SQLite database at ${config.paths.dbFile} (data dir ${config.paths.dataDir}, ` +
+        `from ${process.env.AXIOM_DATA_DIR ? 'AXIOM_DATA_DIR' : 'project default'}): ${error?.message}`
+    );
+    throw error;
+  }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA foreign_keys = ON;');

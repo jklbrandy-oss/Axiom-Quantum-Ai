@@ -9,6 +9,7 @@ const STATUS_TONE: Record<string, string> = {
   IN_POSITION: 'green',
   CANDIDATE: 'cyan',
   HONEYPOT_SKIP: 'red',
+  NON_LIVE_SKIP: 'muted', // in the entry band but NOT in the live market feed (simulated)
   RISK_PILL_SKIP: 'red',
   SMART_MONEY_SKIP: 'amber',
   TOO_YOUNG: 'amber',

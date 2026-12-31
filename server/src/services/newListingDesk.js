@@ -63,7 +63,7 @@ const state = {
   aiExitHoldAt: new Map(), // symbol -> { positionId, ts } - throttles the min-hold HOLD notice
   lastEntryAt: new Map(), // symbol -> ts of last desk entry
   decisions: [], // newest-first pipeline ledger
-  skipCounts: { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, ai: 0 },
+  skipCounts: { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, nonLive: 0, ai: 0 },
   lastError: null,
 };
 
@@ -290,10 +290,14 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   const price = ticker?.price ?? prices?.[listing.symbol] ?? listing.basePrice;
   const changeSinceListingPct = ticker?.changeSinceListingPct ?? 0;
   const change1hPct = ticker?.change1h ?? 0;
+  // "Present in the live market feed" == the symbol exists in the DEX adapter's
+  // live map (dexScreenerProvider.live == /api/health marketData.liveSymbols):
+  // ticker.live is true ONLY when a real Solana pair was resolved for it.
+  const live = ticker?.live === true;
   // Judge ONLY a resolved live DEX price (ticker.live from the DEX adapter):
   // a simulated / unresolved listing has no real feed to measure, so its
   // 4-tick range is not sampled and the gate stays fail-open (uncounted).
-  const feedVolatility = ticker?.live === true
+  const feedVolatility = live
     ? provider.getFeedVolatility?.(listing.symbol, configs.risk?.feedVolatilityTicks) ?? null
     : null;
   const position = paper.getOpenPositions({ [listing.symbol]: price }).find((p) => p.symbol === listing.symbol) ?? null;
@@ -308,6 +312,12 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   } else if (ageState.pastBand) {
     status = 'EXPIRED';
     reason = `Entry band closed (${Math.round(ageMinutes)}m old, band ${band.minMinutes}-${band.maxMinutes}m)`;
+  } else if (configs.desk.requireLiveFeed && !live) {
+    // Core rule: inside the entry band but NOT in the live market feed. The
+    // price is a generated walk, so a fill here is a coin flip on modelled
+    // noise. Tracked for visibility only - never reviewed, never traded.
+    status = 'NON_LIVE_SKIP';
+    reason = `No live market feed for ${listing.symbol} (${ticker?.dataSource ?? 'simulated'}) - not in liveSymbols; entries require a resolved live DEX pair (desk.requireLiveFeed)`;
   } else if (!honeypot.passed) {
     status = 'HONEYPOT_SKIP';
     reason = honeypot.summary;
@@ -334,6 +344,8 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
     price,
     changeSinceListingPct,
     change1hPct,
+    live, // in the live market feed (liveSymbols) - required for entries
+    nonLiveFeed: !live,
     feedVolatility, // 4-tick price range of this listing's feed (feed-quality gate)
     position,
     status,
@@ -396,6 +408,49 @@ function reentryBlocked(symbol, deskCfg, now) {
   return cdMs > 0 && last > 0 && now - last < cdMs;
 }
 
+// Entry confirmation window (Option E, N-tick range variant). A pending BUY may
+// only fill once the plan is at least N engine ticks old AND the feed range
+// over that same N-tick window is <= entryShockMaxPct. Range, not net move: a
+// launch spike that round-trips flat still stops a position out. The metric is
+// the same feedVolatility() window the quality gate uses (N+1 samples), fed by
+// recordTickPrices() for EVERY symbol in getPrices() - listing series included,
+// so no new sampler is needed and no risk limit is touched. Fail-open: too few
+// samples (fresh symbol / cold history) counts as calm, exactly like
+// feedQuality.js. Both 0 = gate disabled.
+export function entryConfirmGate({ symbol, provider, plan, cfg = {}, now = Date.now() }) {
+  const needTicks = Math.max(0, Math.floor(Number(cfg.entryConfirmTicks) || 0));
+  const shockMax = Math.max(0, Number(cfg.entryShockMaxPct) || 0);
+  if (needTicks <= 0 && shockMax <= 0) return { blocked: false };
+  const window = Math.max(1, needTicks); // ticks measured by BOTH checks
+  const tickMs = Math.max(250, Number(config.engine.tickIntervalMs) || 4000);
+  const elapsedTicks = (now - Number(plan?.createdAt ?? now)) / tickMs;
+  const vol = provider?.getFeedVolatility?.(symbol, window) ?? null;
+  const rangePct = Number.isFinite(vol?.rangePct) ? vol.rangePct : null;
+  const detail = `${window}-tick range ${rangePct != null ? `${rangePct.toFixed(1)}%` : 'n/a'} (limit ${shockMax}%), plan age ${Math.max(0, elapsedTicks).toFixed(1)}/${window} ticks`;
+  if (elapsedTicks < window) {
+    return { blocked: true, reason: `Entry held: confirming entry window (${window} tick${window === 1 ? '' : 's'} after approval)`, detail };
+  }
+  if (shockMax > 0 && rangePct != null && rangePct > shockMax) {
+    return { blocked: true, reason: `Entry held: launch-window spike above ${shockMax}% - waiting for a calm tape`, detail };
+  }
+  return { blocked: false, rangePct, ticks: window };
+}
+
+// Conviction sizing (Option D, opt-in, bounded). The DeepSeek confidence only
+// ever SHRINKS a desk entry: confidence/100 clamped to [confidenceSizingFloor,
+// 1]. A missing/zero confidence (heuristic fallback) fails OPEN at 1 so an
+// unavailable LLM can never resize or block an entry. It rides the existing
+// `sizeScale` argument of paper.openPosition -> computePositionSize, so every
+// risk cap and the minNotionalUsd floor still apply unchanged.
+export function convictionScale(confidence, cfg = {}) {
+  if (!cfg?.confidenceSizing) return 1;
+  const conf = Number(confidence);
+  if (!Number.isFinite(conf) || conf <= 0) return 1;
+  const rawFloor = Number(cfg.confidenceSizingFloor);
+  const floor = Number.isFinite(rawFloor) ? Math.min(1, Math.max(0.25, rawFloor)) : 0.5;
+  return Math.min(1, Math.max(floor, conf / 100));
+}
+
 // Paper entry for an approved candidate. Applies the full risk-manager guard
 // (correlated cap, daily trade cap, weekly kill switch, loss-streak cooldown,
 // per-symbol post-exit cooldown written by the engine) and attaches the
@@ -405,6 +460,12 @@ function tryEnter({ ev, review, configs, now, prices }) {
   const riskConfig = configs.risk;
   const price = ev.price;
   if (!price || price <= 0) return { ok: false, reason: 'No market price available' };
+  // Core rule, defense in depth (desk.requireLiveFeed): a plan approved on a
+  // resolved pair must not fill after that pair leaves the live market feed
+  // (delisting / feed outage). hold:false -> the plan is cancelled, not retried.
+  if (cfg.requireLiveFeed && ev.ticker?.live !== true) {
+    return { ok: false, hold: false, reason: `No live market feed for ${ev.symbol} (${ev.ticker?.dataSource ?? 'simulated'}) - entry cancelled (desk.requireLiveFeed)` };
+  }
   // Hard re-check of the ~4h entry band at execution time: an approval queued
   // inside the band must not fill after the band has closed (hold:false cancels
   // the plan instead of retrying every tick).
@@ -442,6 +503,7 @@ function tryEnter({ ev, review, configs, now, prices }) {
   });
   if (!guard.allowed) return { ok: false, hold: true, reason: guard.reasons.join('; ') };
   const ladder = tpLadder(riskConfig);
+  const convScale = convictionScale(review?.confidence, cfg);
   const res = paper.openPosition({
     symbol: ev.symbol,
     price,
@@ -450,7 +512,7 @@ function tryEnter({ ev, review, configs, now, prices }) {
     strategy: 'new_listing_desk',
     confidence: Number(review?.confidence ?? 0),
     source: 'desk',
-    sizeScale: gate.scale,
+    sizeScale: gate.scale * convScale, // feed-quality scale x conviction scale (both <= 1)
     note: `DeepSeek approval #${review?.id ?? 'n/a'} (${review?.provider ?? 'heuristic'}) | ${String(review?.rationale ?? '').slice(0, 140)}`,
     plan: {
       stopLossPct: riskConfig.deskStopLossPct,
@@ -459,6 +521,7 @@ function tryEnter({ ev, review, configs, now, prices }) {
       desk: 'new_listing',
       meta: {
         approvalId: review?.id ?? null,
+        confidenceScale: convScale,
         category: ev.listing.category,
         socialBonusPct: ev.social.bonusPct,
         smartMoneyVerdict: ev.smartMoney.verdict,
@@ -532,6 +595,7 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
         state.lastStatus.set(ev.symbol, ev.status);
         if (!ev.needsReview) {
           if (ev.status === 'EXPIRED') state.skipCounts.window += 1;
+          else if (ev.status === 'NON_LIVE_SKIP') state.skipCounts.nonLive += 1;
           else if (ev.status === 'HONEYPOT_SKIP') state.skipCounts.honeypot += 1;
           else if (ev.status === 'RISK_PILL_SKIP') state.skipCounts.riskPill += 1;
           else if (ev.status === 'SMART_MONEY_SKIP') state.skipCounts.smartMoney += 1;
@@ -615,6 +679,25 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
         }
         continue;
       }
+      // Entry confirmation window (Option E): the plan must be at least N ticks
+      // old and the N-tick feed range must be <= entryShockMaxPct. The reason is
+      // a CONSTANT string per cause so the ledger gets exactly one HELD row
+      // (never one per tick); the live numbers ride on plan.confirmDetail.
+      const confirm = entryConfirmGate({ symbol, provider, plan, cfg: configs.desk, now });
+      if (confirm.blocked) {
+        plan.confirmDetail = confirm.detail ?? null;
+        const nextReason = confirm.reason;
+        if (!plan.held || plan.reason !== nextReason) {
+          plan.held = true;
+          plan.heldAt = now;
+          plan.reason = nextReason;
+          pushDecision({ symbol, status: 'HELD', action: 'HOLD', confidence: plan.approval.confidence, detail: `Paper entry held: ${nextReason}${confirm.detail ? ` (${confirm.detail})` : ''}`, approvalId: plan.approval.id });
+        } else {
+          plan.reason = nextReason;
+        }
+        continue;
+      }
+      plan.confirmDetail = null;
       const res = tryEnter({ ev, review: plan.approval, configs, now, prices });
       if (res.ok) {
         state.pending.delete(symbol);
@@ -673,8 +756,9 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     const riskPillSkip = pill.max > Number(configs.desk.maxRiskPill);
     const ticker = provider?.getListingTicker ? provider.getListingTicker(listing.symbol) : null;
     const price = ticker?.price ?? prices[listing.symbol] ?? listing.basePrice;
+    const live = ticker?.live === true; // in the live market feed (liveSymbols)
     // Same live-only rule as the gate above: no metric for simulated listings.
-    const feedVol = ticker?.live === true
+    const feedVol = live
       ? provider?.getFeedVolatility?.(listing.symbol, configs.risk?.feedVolatilityTicks) ?? null
       : null;
     const position = openPositions.find((p) => p.symbol === listing.symbol) ?? null;
@@ -689,6 +773,10 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     } else if (ageState.pastBand) {
       status = 'EXPIRED';
       reason = `Entry band closed (${Math.round(ageMinutes)}m old, band ${band.minMinutes}-${band.maxMinutes}m)`;
+    } else if (configs.desk.requireLiveFeed && !live) {
+      // Mirror of evaluateListing (keep the two ladders in sync).
+      status = 'NON_LIVE_SKIP';
+      reason = `No live market feed for ${listing.symbol} (${ticker?.dataSource ?? 'simulated'}) - not in liveSymbols; entries require a resolved live DEX pair (desk.requireLiveFeed)`;
     } else if (!honeypot.passed) {
       status = 'HONEYPOT_SKIP';
       reason = honeypot.summary;
@@ -730,7 +818,8 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       marketCap: ticker?.marketCap ?? listing.marketCap,
       volume24h: ticker?.volume24h ?? listing.baseVolume ?? null,
       dataSource: ticker?.dataSource ?? 'simulated',
-      live: Boolean(ticker?.live),
+      live,
+      nonLiveFeed: !live,
       pairAddress: ticker?.pairAddress ?? null,
       dexId: ticker?.dexId ?? null,
       riskPills: pill.pills,
@@ -786,6 +875,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
             reason: pending.reason,
             held: Boolean(pending.held),
             heldAt: pending.heldAt ?? null,
+            confirmDetail: pending.confirmDetail ?? null,
           }
         : null,
       position: position
@@ -806,7 +896,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     };
   });
 
-  const order = { IN_POSITION: 0, CANDIDATE: 1, HONEYPOT_SKIP: 2, RISK_PILL_SKIP: 3, SMART_MONEY_SKIP: 4, EXPIRED: 6, TOO_YOUNG: 7 };
+  const order = { IN_POSITION: 0, CANDIDATE: 1, HONEYPOT_SKIP: 2, NON_LIVE_SKIP: 2, RISK_PILL_SKIP: 3, SMART_MONEY_SKIP: 4, EXPIRED: 6, TOO_YOUNG: 7 };
   rows.sort((a, b) => (order[a.status] ?? 5) - (order[b.status] ?? 5) || b.listedAt - a.listedAt);
   const count = (status) => rows.filter((r) => r.status === status).length;
   const deskPositions = openPositions.filter((p) => p.source === 'desk' || p.desk === 'new_listing');
@@ -848,6 +938,22 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       },
       smartMoney: { skipOnNetSelling: configs.smartMoney.skipOnNetSelling, accumulatingBonusPct: configs.smartMoney.confidenceBonusPct, minNetUsd: configs.smartMoney.minNetUsd },
       social: { minFollowers: configs.social.minFollowers, minEngagementRate: configs.social.minEngagementRate, confidenceBonusPct: configs.social.confidenceBonusPct },
+      nonLiveFeed: {
+        requireLiveFeed: Boolean(configs.desk.requireLiveFeed),
+        rule: configs.desk.requireLiveFeed
+          ? 'Entries require the symbol to be in the live market feed (liveSymbols); live=false = NON_LIVE_SKIP (simulated price walk, never traded)'
+          : 'Live-feed requirement disabled - simulated listings may be traded (desk.requireLiveFeed = false)',
+      },
+      entryConfirm: {
+        ticks: Math.max(0, Number(configs.desk.entryConfirmTicks) || 0),
+        shockMaxPct: Math.max(0, Number(configs.desk.entryShockMaxPct) || 0),
+        rule: 'A pending BUY fills only when the plan is >= entryConfirmTicks old AND the feed range over that N-tick window is <= entryShockMaxPct (0 = gate off)',
+      },
+      convictionSizing: {
+        enabled: Boolean(configs.desk.confidenceSizing),
+        floor: Number(configs.desk.confidenceSizingFloor),
+        rule: 'DeepSeek confidence may only shrink a desk entry: scale = clamp(confidence/100, floor, 1)',
+      },
       risk: {
         deskStopLossPct: configs.risk.deskStopLossPct,
         ladder: tpLadder(configs.risk),
@@ -884,6 +990,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       reason: p.reason,
       held: Boolean(p.held),
       heldAt: p.heldAt ?? null,
+      confirmDetail: p.confirmDetail ?? null,
     })),
     decisions: state.decisions.slice(0, 40),
     smartMoney: {
@@ -903,6 +1010,8 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       expired: count('EXPIRED'),
       candidates: count('CANDIDATE'),
       honeypotSkips: count('HONEYPOT_SKIP'),
+      nonLiveSkips: count('NON_LIVE_SKIP'),
+      liveListings: rows.filter((r) => r.live).length, // resolved in the live market feed
       riskPillSkips: count('RISK_PILL_SKIP'),
       smartMoneySkips: count('SMART_MONEY_SKIP'),
       inPosition: count('IN_POSITION'),

@@ -23,6 +23,28 @@ export const DEFAULT_DESK_CONFIG = {
   pendingTtlMinutes: 20,
   aiRefreshMinutes: 5, // re-run the DeepSeek review when the context signature changes or TTL expires
   reentryCooldownMinutes: 20, // do not re-enter the same symbol right after an exit
+  // --- entry safety 1/2 (added after the QUIET stop-out, 2026-12-31) ---------
+  // Core rule: entries require the symbol to be present in the LIVE market feed
+  // (/api/health marketData.liveSymbols == dexScreenerProvider.live). A listing
+  // without a resolved live DEX pair (live=false, dataSource=simulated) runs a
+  // generated price walk: a 1.5% stop there is a coin flip on modelled noise
+  // (7%/tick sigma -> P(stop on the next tick) ~ 41%), not a liquidity event.
+  // Such listings stay tracked for visibility but can never open a paper
+  // position (status NON_LIVE_SKIP). This is the only new key that ships ON.
+  requireLiveFeed: true,
+  // --- entry safety 2/2: confirmation window (0 = off, ships disabled) ------
+  // A pending BUY fills only once the plan is at least `entryConfirmTicks`
+  // engine ticks old AND the feed range over that same N-tick window is
+  // <= `entryShockMaxPct` (no launch-window spike). Recommended when enabling:
+  // entryConfirmTicks 1 / entryShockMaxPct 5 (one 4s tick + <=5% range).
+  entryConfirmTicks: 0,
+  entryShockMaxPct: 0,
+  // --- optional conviction sizing (off by default, ships disabled) ----------
+  // DeepSeek confidence may only SHRINK a desk entry:
+  // scale = clamp(confidence / 100, confidenceSizingFloor, 1). Never enlarges.
+  // A missing/zero confidence (heuristic fallback) fails open at 1.
+  confidenceSizing: false,
+  confidenceSizingFloor: 0.5,
 };
 
 // Market-data provider ids accepted by the engine (runtime selectable).
@@ -167,7 +189,15 @@ export function seedDefaults() {
 // are missing from the stored object - a key the user has already set (for
 // example engine.newListingsOnly=false) is never overwritten. Idempotent.
 const MIGRATED_FIELDS = {
-  desk: ['entryAgeToleranceMinutes', 'retainPastBandMinutes'],
+  desk: [
+    'entryAgeToleranceMinutes',
+    'retainPastBandMinutes',
+    'requireLiveFeed',
+    'entryConfirmTicks',
+    'entryShockMaxPct',
+    'confidenceSizing',
+    'confidenceSizingFloor',
+  ],
   engine: ['newListingsOnly', 'axiomData'],
   risk: ['minHoldBars', 'maxTradesPerDay'],
 };

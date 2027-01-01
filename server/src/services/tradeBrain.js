@@ -24,6 +24,7 @@
 import { config } from '../config/index.js';
 import { createLogger } from '../core/logger.js';
 import { deepSeekKeyConfigured, deepseekModel, isDegraded, transportStatus } from './aiProviders.js';
+import { onChainRiskStatus } from './onChainRisk.js';
 
 const log = createLogger('ai:brain');
 
@@ -261,6 +262,10 @@ export function brainStatus({ budget = null } = {}) {
       scanner: { ...state.bySurface.scanner },
     },
     transport: { degraded: transport.degraded, degradedUntil: transport.degradedUntil, degradedReason: transport.degradedReason },
+    // On-chain risk engine for migrated Solana coins (desk gate + review input).
+    // FAIL and UNKNOWN both block a desk entry; thresholds/weights are reported
+    // here so the dashboard can show exactly what the gate enforces.
+    onChain: onChainRiskStatus(),
     budget,
   };
 }

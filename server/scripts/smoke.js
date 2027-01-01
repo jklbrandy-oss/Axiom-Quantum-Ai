@@ -23,12 +23,19 @@ const checks = [
   { method: 'GET', path: '/api/ai/decisions?limit=5', keys: ['decisions'] },
   { method: 'GET', path: '/api/agent/manifest', keys: ['actions', 'endpoints', 'policy'] },
   { method: 'GET', path: '/api/agent/audit', keys: ['audit'] },
-  { method: 'GET', path: '/api/new-listings', keys: ['listings', 'stats', 'window', 'rules', 'smartMoney', 'social', 'approvals', 'pending', 'decisions', 'positions', 'safety'] },
+  { method: 'GET', path: '/api/new-listings', keys: ['listings', 'stats', 'window', 'rules', 'rules.onChain', 'stats.onChainSkips', 'stats.onChainUnknownSkips', 'smartMoney', 'social', 'approvals', 'pending', 'decisions', 'positions', 'safety'] },
   { method: 'GET', path: '/api/smart-money', keys: ['board', 'cohort', 'config', 'rules'] },
   { method: 'GET', path: '/api/social', keys: ['board', 'config', 'rules'] },
   { method: 'GET', path: '/api/approvals?limit=5', keys: ['approvals', 'stats', 'ai', 'safety'] },
-  { method: 'GET', path: '/api/desk/rules', keys: ['honeypot', 'riskPills', 'windowHours', 'entryWindow', 'maxRiskPill'] },
+  { method: 'GET', path: '/api/desk/rules', keys: ['honeypot', 'riskPills', 'windowHours', 'entryWindow', 'maxRiskPill', 'onChain'] },
 ];
+
+// Keys may be dotted paths ("rules.onChain") so nested payloads can be checked.
+function valueAt(body, key) {
+  return String(key)
+    .split('.')
+    .reduce((acc, part) => (acc == null ? acc : acc[part]), body);
+}
 
 // Routes that depend on live desk data are resolved at run time.
 async function dynamicChecks() {
@@ -37,7 +44,7 @@ async function dynamicChecks() {
   const rows = Array.isArray(desk?.listings) ? desk.listings : [];
   const symbol = (rows.find((r) => r.inWindow) ?? rows[0])?.symbol;
   if (!symbol) return results;
-  results.push({ method: 'GET', path: `/api/new-listings/${symbol}`, keys: ['symbol', 'status', 'honeypot', 'social', 'smartMoney', 'rules', 'approvals'] });
+  results.push({ method: 'GET', path: `/api/new-listings/${symbol}`, keys: ['symbol', 'status', 'onChain', 'onChain.state', 'onChain.checks', 'honeypot', 'social', 'smartMoney', 'rules', 'approvals'] });
   results.push({ method: 'POST', path: `/api/new-listings/${symbol}/review`, body: {}, keys: ['symbol', 'review', 'honeypot', 'smartMoney'] });
   results.push({ method: 'GET', path: `/api/approvals?limit=3&symbol=${symbol}`, keys: ['approvals', 'stats'] });
   return results;
@@ -60,7 +67,7 @@ async function run() {
         body: check.body ? JSON.stringify(check.body) : undefined,
       });
       const body = await res.json().catch(() => null);
-      const missing = check.keys.filter((k) => !body || body[k] === undefined);
+      const missing = check.keys.filter((k) => !body || valueAt(body, k) === undefined);
       const ok = res.ok && missing.length === 0;
       if (!ok) failed += 1;
       console.log(

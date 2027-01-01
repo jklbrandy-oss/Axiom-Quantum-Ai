@@ -1,8 +1,10 @@
 // New-listing desk API: ~4h entry-band pipeline (3h55m-4h05m), smart-money
-// tracker, social monitor and the DeepSeek approval feed. Paper-only throughout.
+// tracker, social monitor, the on-chain risk gate for migrated coins and the
+// DeepSeek approval feed. Paper-only throughout.
 import { Router } from 'express';
 import { getProvider } from '../services/tradingEngine.js';
 import { getDeskState, getDeskListing, reviewListingNow, readDeskConfigs, riskPillSummary, entryBand } from '../services/newListingDesk.js';
+import { onChainRules } from '../services/onChainRisk.js';
 import { getListingCatalog } from '../data/newListings.js';
 import { getSmartMoneyBoard, getSmartMoneyCohortSummary } from '../services/smartMoney.js';
 import { getSocialBoard, scanSocialAlerts } from '../services/socialMonitor.js';
@@ -127,6 +129,8 @@ router.get(
       }),
       windowHours: configs.desk.windowHours, // entry-band centre in hours (kept for compatibility)
       entryWindow: entryBand(configs.desk), // { centerMinutes, toleranceMinutes, minMinutes, maxMinutes, label }
+      // On-chain risk engine for migrated coins (thresholds, weights, check list).
+      onChain: onChainRules(),
       maxRiskPill: configs.desk.maxRiskPill,
       paperOnly: true,
       ts: Date.now(),

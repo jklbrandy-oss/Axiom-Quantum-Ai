@@ -19,6 +19,11 @@
 const RPC_METHOD = 'getMultipleAccounts';
 const MAX_BACKOFF_MS = 10 * 60 * 1000;
 
+// SPL program ids. Token-2022 mints are the ones that can carry a transfer-fee
+// extension, so services/onChainRisk.js needs to tell the two programs apart.
+export const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+export const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+
 // 'https://mainnet.helius-rpc.com/?api-key=abc' -> 'https://mainnet.helius-rpc.com/?api-key=***'
 export function redactUrl(url) {
   const text = String(url ?? '');
@@ -70,6 +75,90 @@ export function parseMintAccounts(result, symbols = []) {
     if (info) accounts.set(symbols[i], info);
   }
   return { slot: Number.isFinite(slotNumber) ? slotNumber : null, accounts };
+}
+
+// getAccountInfo(jsonParsed) result for ONE mint -> the shape the on-chain risk
+// engine scores (authorities, supply in UI units, program, extensions + the
+// Token-2022 transfer-fee state when the extension is present).
+export function parseMintLookup(result, address = null) {
+  const rawSlot = Number(result?.context?.slot);
+  const slot = Number.isFinite(rawSlot) ? rawSlot : null;
+  const value = result?.value ?? null;
+  if (!value) {
+    return {
+      exists: false,
+      address,
+      slot,
+      programId: null,
+      token2022: false,
+      supply: null,
+      decimals: null,
+      supplyUi: null,
+      mintAuthority: null,
+      freezeAuthority: null,
+      isInitialized: false,
+      extensions: [],
+      transferFeeConfig: null,
+      note: 'account not found on-chain',
+    };
+  }
+  const info = value?.data?.parsed?.info ?? null;
+  if (!info) {
+    return {
+      exists: false,
+      address,
+      slot,
+      programId: value?.owner ? String(value.owner) : null,
+      token2022: String(value?.owner ?? '') === TOKEN_2022_PROGRAM_ID,
+      supply: null,
+      decimals: null,
+      supplyUi: null,
+      mintAuthority: null,
+      freezeAuthority: null,
+      isInitialized: false,
+      extensions: [],
+      transferFeeConfig: null,
+      note: 'account is not a jsonParsed mint',
+    };
+  }
+  const supply = Number(info.supply);
+  const decimals = Number(info.decimals);
+  const programId = value?.owner ? String(value.owner) : null;
+  const rawExtensions = Array.isArray(info.extensions) ? info.extensions : [];
+  const extensions = rawExtensions.map((e) => String(e?.extension ?? e));
+  const feeExtension = rawExtensions.find((e) => String(e?.extension) === 'transferFeeConfig') ?? null;
+  return {
+    exists: true,
+    address,
+    slot,
+    programId,
+    token2022: programId === TOKEN_2022_PROGRAM_ID,
+    supply: Number.isFinite(supply) ? supply : null,
+    decimals: Number.isFinite(decimals) ? decimals : null,
+    supplyUi: Number.isFinite(supply) && Number.isFinite(decimals) ? supply / 10 ** decimals : null,
+    mintAuthority: info.mintAuthority ? String(info.mintAuthority) : null,
+    freezeAuthority: info.freezeAuthority ? String(info.freezeAuthority) : null,
+    isInitialized: info.isInitialized !== false,
+    extensions,
+    transferFeeConfig: feeExtension?.state ?? null,
+    note: null,
+  };
+}
+
+// getTokenLargestAccounts result -> { mint, slot, accounts: [{ address, uiAmount }] }.
+// uiAmount is the UI (decimal-adjusted) balance; the risk engine divides it by
+// the mint's UI supply, so both sides stay in the same unit.
+export function parseLargestAccounts(result, mint = null) {
+  const rawSlot = Number(result?.context?.slot);
+  const value = Array.isArray(result?.value) ? result.value : [];
+  const accounts = value
+    .map((entry) => ({
+      address: entry?.address ? String(entry.address) : null,
+      uiAmount: Number(entry?.uiAmount ?? entry?.uiAmountString),
+      decimals: Number.isFinite(Number(entry?.decimals)) ? Number(entry.decimals) : null,
+    }))
+    .filter((entry) => entry.address && Number.isFinite(entry.uiAmount));
+  return { mint, slot: Number.isFinite(rawSlot) ? rawSlot : null, accounts };
 }
 
 export class SolanaRpcReader {
@@ -165,6 +254,49 @@ export class SolanaRpcReader {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  // Single JSON-RPC read used by the migrated-coin risk engine
+  // (services/onChainRisk.js). Returns `result` and throws RPC_* codes; the
+  // credential never appears in the error text (sanitized like every other path).
+  async lookupCall(method, params = []) {
+    try {
+      const json = await this.rpcCall({ jsonrpc: '2.0', id: 1, method, params });
+      if (json?.error) {
+        const error = new Error(`RPC error ${json.error.code ?? ''} ${String(json.error.message ?? '')}`.trim());
+        error.code = 'RPC_ERROR';
+        throw error;
+      }
+      return json?.result ?? null;
+    } catch (error) {
+      const message = String(error?.message || error);
+      const code = String(error?.code ?? '').startsWith('RPC_')
+        ? error.code
+        : /timeout/i.test(message)
+          ? 'RPC_TIMEOUT'
+          : /HTTP \d+/.test(message)
+            ? 'RPC_HTTP'
+            : 'RPC_NETWORK';
+      const wrapped = new Error(sanitizeText(message, this.url).slice(0, 180));
+      wrapped.code = code;
+      throw wrapped;
+    }
+  }
+
+  // Mint account (jsonParsed): authorities, supply, program, extensions.
+  async readMint(mint) {
+    const address = String(mint ?? '');
+    if (!address) throw Object.assign(new Error('mint address required'), { code: 'RPC_BAD_REQUEST' });
+    const result = await this.lookupCall('getAccountInfo', [address, { encoding: 'jsonParsed', commitment: 'confirmed' }]);
+    return parseMintLookup(result, address);
+  }
+
+  // Top token accounts by balance (concentration source).
+  async readLargestAccounts(mint) {
+    const address = String(mint ?? '');
+    if (!address) throw Object.assign(new Error('mint address required'), { code: 'RPC_BAD_REQUEST' });
+    const result = await this.lookupCall('getTokenLargestAccounts', [address, { commitment: 'confirmed' }]);
+    return parseLargestAccounts(result, address);
   }
 
   // One read cycle. Never throws: failures degrade status and schedule backoff.

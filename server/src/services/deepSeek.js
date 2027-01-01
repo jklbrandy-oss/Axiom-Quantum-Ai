@@ -16,6 +16,7 @@
 import { execute, query, queryOne } from '../db/index.js';
 import { config } from '../config/index.js';
 import { deepseekChatJson, parseStructuredJson, deepSeekKey, deepseekModel, normalizeAiProvider, transportStatus, aiProviderStatus } from './aiProviders.js';
+import { onChainContext } from './onChainRisk.js';
 import {
   brainStatus,
   degradeReasonNow,
@@ -90,7 +91,7 @@ export function getDeepSeekStatus() {
 
 // Build the compact, secret-free context sent to the reviewer (and stored on
 // the approval row for auditability).
-export function buildReviewContext({ symbol, listing, honeypot, social, smartMoney, market = {}, position = null }) {
+export function buildReviewContext({ symbol, listing, honeypot, social, smartMoney, market = {}, position = null, ticker = null, onChain = null }) {
   return {
     symbol,
     name: listing?.name ?? symbol,
@@ -133,6 +134,10 @@ export function buildReviewContext({ symbol, listing, honeypot, social, smartMon
       bonusPct: 0,
       note: 'Smart-money flow is UNKNOWN (no verified wallet feed) - excluded from the decision',
     },
+    // On-chain risk engine (services/onChainRisk.js): the migrated-coin reads.
+    // NOT_APPLICABLE = simulated listing (no real mint); FAIL / UNKNOWN are
+    // blocking and the desk never reaches the brain for those anyway.
+    onChain: onChain ?? onChainContext(ticker, { symbol }),
     position: position
       ? { id: position.id, qty: position.qty, entryPrice: position.entry_price ?? position.entryPrice, stopLoss: position.stop_loss ?? position.stopLoss, pnlPct: position.pnlPct ?? null }
       : null,
@@ -237,6 +242,9 @@ const SYSTEM_PROMPT =
   'You are the sole trade-analysis brain. Review the JSON context and respond with strict JSON only: ' +
   '{"action":"BUY"|"SELL"|"HOLD"|"NO_TRADE","confidence":0-100,"rationale":"one or two sentences","checks":["short rule checks"]}. ' +
   'Hard rules: if honeypot.passed is false the action must be NO_TRADE. ' +
+  'If onChain.state is FAIL or UNKNOWN the action must be NO_TRADE (on-chain risk is blocking and fail-closed). ' +
+  'Any field flagged approx:true in onChain (venue, pumpMint, concentration, impact) is a heuristic or depth model, NOT a chain read - never treat it as verified. ' +
+  'onChain.state NOT_APPLICABLE means the listing is simulated and has no on-chain mint - it is not a chain read either. ' +
   'Any input marked available:false (social, smartMoney) is UNKNOWN - do not invent numbers for it and do not assume it is positive. ' +
   'Never approve live trading - the desk is paper-only.';
 
@@ -289,9 +297,9 @@ function degradedReview({ ctx, cfg, reason, detail = null }) {
 }
 
 // Main entry: returns an approval decision, persisted for the audit trail.
-export async function reviewListingTrade({ symbol, listing, honeypot, social, smartMoney, market = {}, position = null, config: partial = {} }) {
+export async function reviewListingTrade({ symbol, listing, honeypot, social, smartMoney, market = {}, position = null, ticker = null, onChain = null, config: partial = {} }) {
   const cfg = { ...DEFAULT_DEEPSEEK_CONFIG, ...partial };
-  const ctx = buildReviewContext({ symbol, listing, honeypot, social, smartMoney, market, position });
+  const ctx = buildReviewContext({ symbol, listing, honeypot, social, smartMoney, market, position, ticker, onChain });
   let review;
   if (!cfg.enabled) {
     review = {

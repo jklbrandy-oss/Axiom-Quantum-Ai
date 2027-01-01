@@ -6,6 +6,14 @@
 //                             are TOO_YOUNG, older ones EXPIRED - never traded.
 //   2. Honeypot filters     - 8 hard-skip rules (+ young-listing guard)
 //   3. Risk-pill rule       - any rug/mint/freeze/LP pill above maxRiskPill = SKIP
+//   3b. On-chain risk       - migrated coins only (a resolved live DEX pair):
+//                             6 blocking JSON-RPC checks (mint authority, freeze
+//                             authority, Token-2022 transfer fee, top-holder
+//                             concentration, liquidity depth, buy+sell impact) plus
+//                             a composite riskScore <= 40; creator wallet is
+//                             advisory. FAIL = ONCHAIN_SKIP, UNKNOWN =
+//                             ONCHAIN_UNKNOWN_SKIP (fail-closed). Simulated
+//                             listings are NOT_APPLICABLE and never skipped.
 //   4. Smart-money tracker  - UNKNOWN: no verified wallet feed is connected, so
 //                             the simulator is display-only (usedInDecisions:false)
 //                             and there is NO smart-money skip or bonus any more
@@ -45,6 +53,7 @@ import {
   setSetting,
 } from './settings.js';
 import { canOpenPosition, tpLadder } from './riskManager.js';
+import { cachedOnChainRisk, primeOnChainRisk, onChainRules, resetOnChainRiskForTests } from './onChainRisk.js';
 import * as paper from './paperTrading.js';
 import { feedGate, noteFeedGateShadow } from './feedQuality.js';
 
@@ -71,7 +80,7 @@ const state = {
   aiExitHoldAt: new Map(), // symbol -> { positionId, ts } - throttles the min-hold HOLD notice
   lastEntryAt: new Map(), // symbol -> ts of last desk entry
   decisions: [], // newest-first pipeline ledger
-  skipCounts: { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, nonLive: 0, ai: 0 },
+  skipCounts: { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, nonLive: 0, onChain: 0, ai: 0 },
   lastError: null,
 };
 
@@ -304,6 +313,10 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   // live map (dexScreenerProvider.live == /api/health marketData.liveSymbols):
   // ticker.live is true ONLY when a real Solana pair was resolved for it.
   const live = ticker?.live === true;
+  // On-chain risk (migrated coins only). A simulated / unresolved listing has no
+  // real mint -> NOT_APPLICABLE -> not blocking, so the ladder below is unchanged
+  // for it. A real mint whose read has not landed yet is UNKNOWN -> blocking.
+  const onChain = cachedOnChainRisk(ticker, { symbol: listing.symbol, now });
   // Judge ONLY a resolved live DEX price (ticker.live from the DEX adapter):
   // a simulated / unresolved listing has no real feed to measure, so its
   // 4-tick range is not sampled and the gate stays fail-open (uncounted).
@@ -334,6 +347,14 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   } else if (riskPillSkip) {
     status = 'RISK_PILL_SKIP';
     reason = `Risk pill '${pill.worstKey}' at ${pill.max}% exceeds the ${configs.desk.maxRiskPill}% ceiling`;
+  } else if (onChain.state === 'FAIL') {
+    // On-chain risk (migrated coins) - blocking, fail-closed.
+    status = 'ONCHAIN_SKIP';
+    reason = `On-chain risk FAIL (score ${onChain.riskScore ?? 'n/a'}/${onChain.riskScoreCeiling}): ${onChain.reason}`;
+  } else if (onChain.state === 'UNKNOWN') {
+    // A real mint whose on-chain state could not be read: UNKNOWN blocks too.
+    status = 'ONCHAIN_UNKNOWN_SKIP';
+    reason = `On-chain risk UNKNOWN (fail-closed): ${onChain.reason}`;
   }
   // NOTE: there is no smart-money gate any more. The smart-money ledger is a
   // labelled simulator and no verified wallet feed is connected, so the signal
@@ -350,6 +371,9 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
     smartMoney,
     pill,
     riskPillSkip,
+    onChain, // on-chain risk verdict for migrated coins (NOT_APPLICABLE = simulated)
+    onChainBlocking: Boolean(onChain?.blocking),
+    onChainVerdict: onChain.state,
     ticker,
     price,
     changeSinceListingPct,
@@ -373,7 +397,11 @@ function aiInputSignature(ev) {
   // Only real, decision-relevant state busts the cache. Social momentum and
   // smart-money flow are UNKNOWN (no verified feeds), so they are not part of
   // the signature.
-  return [ev.honeypot.passed ? 'hp' : `hp_fail:${ev.honeypot.failedRules.length}`, ev.position ? 'in_pos' : 'flat'].join('|');
+  return [
+    ev.honeypot.passed ? 'hp' : `hp_fail:${ev.honeypot.failedRules.length}`,
+    ev.position ? 'in_pos' : 'flat',
+    `oc:${ev.onChain?.state ?? 'NOT_APPLICABLE'}`,
+  ].join('|');
 }
 
 // Hard floor between two LLM calls for the same token, even when a simulated
@@ -405,6 +433,8 @@ async function reviewCandidate({ ev, configs, now }) {
     smartMoney: ev.smartMoney,
     market: { price: ev.price, changeSinceListingPct: ev.changeSinceListingPct, change1hPct: ev.change1hPct },
     position: ev.position,
+    ticker: ev.ticker, // on-chain context for the review (migrated coins)
+    onChain: ev.onChain,
     config: configs.deepSeek,
   });
   state.aiCache.set(ev.symbol, { ts: now, signature, review });
@@ -480,6 +510,12 @@ function tryEnter({ ev, review, configs, now, prices }) {
   const ageState = ageBandState((now - ev.listing.listedAt) / 60_000, cfg);
   if (!ageState.inBand) {
     return { ok: false, hold: false, reason: `Outside the ${ageState.band.label} entry band (${Math.round(ageState.ageMinutes)}m old)` };
+  }
+  // Defense in depth for the on-chain gate (same idea as the live-feed re-check
+  // above): a plan approved before the on-chain read failed/changed must not
+  // fill. hold:false -> the plan is cancelled, not retried.
+  if (ev.onChain?.blocking) {
+    return { ok: false, hold: false, reason: `On-chain risk ${ev.onChain.state} for ${ev.symbol}: ${ev.onChain.reason}` };
   }
   if (reentryBlocked(ev.symbol, cfg, now)) return { ok: false, hold: true, reason: `Re-entry cooldown active for ${ev.symbol}` };
   // Feed-quality gate (4-tick range of the listing's live series). SHADOW by
@@ -565,6 +601,20 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
 
     maybeSpawnListing({ provider, deskCfg: configs.desk, now });
 
+    // On-chain risk (migrated coins): warm the verdict cache BEFORE the gate
+    // ladder reads it. Band-filtered (plus open positions) so the desk spends no
+    // RPC calls on expired coins, and non-blocking: a failed read only yields an
+    // UNKNOWN verdict, which the ladder treats as blocking (fail-closed).
+    const openSymbols = new Set(paper.getOpenPositions(prices).map((p) => p.symbol));
+    const onChainTargets = catalog
+      .filter((l) => {
+        const ageMs = now - l.listedAt;
+        const inBand = ageMs >= band.minMinutes * 60_000 && ageMs <= band.maxMinutes * 60_000;
+        return inBand || openSymbols.has(l.symbol);
+      })
+      .map((l) => ({ symbol: l.symbol, ticker: provider.getListingTicker?.(l.symbol) ?? null }));
+    await primeOnChainRisk({ tickers: onChainTargets, reader: provider.rpc ?? null, now }).catch(() => {});
+
     // Smart money + social keep watching every listing until its band closes
     // (they are inputs to the DeepSeek approval inside the band).
     const activeListings = catalog.filter((l) => now - l.listedAt <= trackMs);
@@ -610,6 +660,7 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
           else if (ev.status === 'NON_LIVE_SKIP') state.skipCounts.nonLive += 1;
           else if (ev.status === 'HONEYPOT_SKIP') state.skipCounts.honeypot += 1;
           else if (ev.status === 'RISK_PILL_SKIP') state.skipCounts.riskPill += 1;
+          else if (ev.status === 'ONCHAIN_SKIP' || ev.status === 'ONCHAIN_UNKNOWN_SKIP') state.skipCounts.onChain += 1;
           pushDecision({ symbol: ev.symbol, status: ev.status, action: 'SKIP', detail: ev.reason });
         } else if (ev.status === 'CANDIDATE' && prev) {
           pushDecision({ symbol: ev.symbol, status: ev.status, action: 'CANDIDATE', detail: `Inside the ${band.label} entry band + honeypot + risk-pill gates passed - awaiting DeepSeek review` });
@@ -729,7 +780,7 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
         state.pending.delete(symbol);
         continue;
       }
-      if (!ev.inWindow || !ev.honeypot.passed || ev.riskPillSkip) {
+      if (!ev.inWindow || !ev.honeypot.passed || ev.riskPillSkip || ev.onChain?.blocking) {
         state.pending.delete(symbol);
         pushDecision({ symbol, status: ev.status, action: 'CANCELLED', detail: `Pending entry cancelled: ${ev.reason ?? 'gate no longer passes'}` });
         continue;
@@ -848,6 +899,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     const ticker = provider?.getListingTicker ? provider.getListingTicker(listing.symbol) : null;
     const price = ticker?.price ?? prices[listing.symbol] ?? listing.basePrice;
     const live = ticker?.live === true; // in the live market feed (liveSymbols)
+    const onChain = cachedOnChainRisk(ticker, { symbol: listing.symbol, now });
     // Same live-only rule as the gate above: no metric for simulated listings.
     const feedVol = live
       ? provider?.getFeedVolatility?.(listing.symbol, configs.risk?.feedVolatilityTicks) ?? null
@@ -874,6 +926,13 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     } else if (riskPillSkip) {
       status = 'RISK_PILL_SKIP';
       reason = `Risk pill '${pill.worstKey}' at ${pill.max}% exceeds the ${configs.desk.maxRiskPill}% ceiling`;
+    } else if (onChain.state === 'FAIL') {
+      // Mirror of evaluateListing (keep the two ladders in sync).
+      status = 'ONCHAIN_SKIP';
+      reason = `On-chain risk FAIL (score ${onChain.riskScore ?? 'n/a'}/${onChain.riskScoreCeiling}): ${onChain.reason}`;
+    } else if (onChain.state === 'UNKNOWN') {
+      status = 'ONCHAIN_UNKNOWN_SKIP';
+      reason = `On-chain risk UNKNOWN (fail-closed): ${onChain.reason}`;
     }
     // No smart-money gate: the ledger is a labelled simulator and no verified
     // wallet feed is connected, so the signal is UNKNOWN and excluded.
@@ -972,6 +1031,39 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
         walletsDistributing: smartMoney.walletsDistributing,
         summary: smartMoney.summary,
       },
+      // On-chain risk for migrated coins. NOT_APPLICABLE = simulated listing (no
+      // real mint, ladder unchanged); FAIL / UNKNOWN are blocking.
+      onChain: {
+        state: onChain.state,
+        blocking: Boolean(onChain.blocking),
+        reason: onChain.reason,
+        notApplicable: Boolean(onChain.notApplicable),
+        mint: onChain.mint,
+        venue: onChain.venue,
+        pumpMint: onChain.pumpMint,
+        riskScore: onChain.riskScore,
+        riskScoreCeiling: onChain.riskScoreCeiling,
+        thresholds: onChain.thresholds,
+        feeBps: onChain.feeBps ?? null,
+        liquidity: onChain.liquidity ?? null,
+        concentration: onChain.concentration ?? null,
+        impact: onChain.impact ?? null,
+        creator: onChain.creator ?? null,
+        checks: (onChain.checks ?? []).map((c) => ({
+          id: c.id,
+          label: c.label,
+          kind: c.kind,
+          status: c.status,
+          detail: c.detail,
+          blocking: Boolean(c.blocking),
+          weight: c.weight ?? 0,
+          approx: Boolean(c.approx),
+        })),
+        approx: onChain.approx ?? null,
+        source: onChain.source ?? 'solana-rpc',
+        readAt: onChain.readAt ?? null,
+        error: onChain.error ?? null,
+      },
       ai,
       pending: pending
         ? {
@@ -1002,7 +1094,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     };
   });
 
-  const order = { IN_POSITION: 0, CANDIDATE: 1, HONEYPOT_SKIP: 2, NON_LIVE_SKIP: 2, RISK_PILL_SKIP: 3, SMART_MONEY_SKIP: 4, EXPIRED: 6, TOO_YOUNG: 7 };
+  const order = { IN_POSITION: 0, CANDIDATE: 1, HONEYPOT_SKIP: 2, NON_LIVE_SKIP: 2, RISK_PILL_SKIP: 3, ONCHAIN_SKIP: 3, ONCHAIN_UNKNOWN_SKIP: 4, SMART_MONEY_SKIP: 4, EXPIRED: 6, TOO_YOUNG: 7 };
   rows.sort((a, b) => (order[a.status] ?? 5) - (order[b.status] ?? 5) || b.listedAt - a.listedAt);
   const count = (status) => rows.filter((r) => r.status === status).length;
   const deskPositions = openPositions.filter((p) => p.source === 'desk' || p.desk === 'new_listing');
@@ -1034,6 +1126,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     rules: {
       honeypot: describeHoneypotRules(configs.honeypot),
       riskPill: { maxRiskPill: Number(configs.desk.maxRiskPill), rule: `Any rug/mint/freeze/LP risk pill above ${configs.desk.maxRiskPill}% = SKIP` },
+      onChain: onChainRules(),
       window: {
         hours: band.centerMinutes / 60,
         minMinutes: band.minMinutes,
@@ -1131,6 +1224,9 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       nonLiveSkips: count('NON_LIVE_SKIP'),
       liveListings: rows.filter((r) => r.live).length, // resolved in the live market feed
       riskPillSkips: count('RISK_PILL_SKIP'),
+      onChainSkips: count('ONCHAIN_SKIP'),
+      onChainUnknownSkips: count('ONCHAIN_UNKNOWN_SKIP'),
+      onChainApplicable: rows.filter((r) => r.onChain && !r.onChain.notApplicable).length,
       smartMoneySkips: count('SMART_MONEY_SKIP'),
       inPosition: count('IN_POSITION'),
       pending: state.pending.size,
@@ -1162,6 +1258,9 @@ export async function reviewListingNow(symbol, { provider = null, now = Date.now
   if (!listing) return null;
   const configs = readDeskConfigs();
   const prices = provider.getPrices();
+  // Refresh the on-chain verdict for this listing first so a manual review sees a
+  // real read instead of an UNKNOWN "not read yet" verdict.
+  await primeOnChainRisk({ tickers: [{ symbol: sym, ticker: provider.getListingTicker?.(sym) ?? null }], reader: provider.rpc ?? null, now }).catch(() => {});
   const ev = evaluateListing({ listing, provider, configs, now, prices });
   state.aiCacheMisses += 1; // manual override always hits the reviewer
   const review = await reviewListingTrade({
@@ -1172,6 +1271,8 @@ export async function reviewListingNow(symbol, { provider = null, now = Date.now
     smartMoney: ev.smartMoney,
     market: { price: ev.price, changeSinceListingPct: ev.changeSinceListingPct, change1hPct: ev.change1hPct },
     position: ev.position,
+    ticker: ev.ticker, // on-chain context for the review (migrated coins)
+    onChain: ev.onChain,
     config: configs.deepSeek,
   });
   state.aiCache.set(ev.symbol, { ts: now, signature: aiInputSignature(ev), review });
@@ -1186,6 +1287,19 @@ export async function reviewListingNow(symbol, { provider = null, now = Date.now
     price: ev.price,
     honeypot: { passed: ev.honeypot.passed, blockers: ev.honeypot.blockers, passedCount: ev.honeypot.passedCount, ruleCount: ev.honeypot.ruleCount, summary: ev.honeypot.summary },
     riskPill: { max: ev.pill.max, key: ev.pill.worstKey, skip: ev.riskPillSkip },
+    onChain: {
+      state: ev.onChain.state,
+      blocking: Boolean(ev.onChain.blocking),
+      reason: ev.onChain.reason,
+      riskScore: ev.onChain.riskScore,
+      riskScoreCeiling: ev.onChain.riskScoreCeiling,
+      mint: ev.onChain.mint,
+      venue: ev.onChain.venue,
+      pumpMint: ev.onChain.pumpMint,
+      checks: ev.onChain.checks,
+      approx: ev.onChain.approx,
+      source: ev.onChain.source,
+    },
     social: { score: ev.social.score, qualifies: ev.social.qualifies, bonusPct: ev.social.bonusPct, summary: ev.social.summary },
     smartMoney: { verdict: ev.smartMoney.verdict, skip: ev.smartMoney.skip, bonusPct: ev.smartMoney.bonusPct, netUsd: ev.smartMoney.netUsd, summary: ev.smartMoney.summary },
     review,
@@ -1220,8 +1334,9 @@ export function resetDeskForTests() {
   state.lastEntryAt.clear();
   state.restoredListings = 0;
   state.decisions.length = 0;
-  state.skipCounts = { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, ai: 0 };
+  state.skipCounts = { window: 0, honeypot: 0, riskPill: 0, smartMoney: 0, nonLive: 0, onChain: 0, ai: 0 };
   state.lastError = null;
+  resetOnChainRiskForTests(); // drop the on-chain verdict cache with the desk state
 }
 
 export function getDeskRuntime() {

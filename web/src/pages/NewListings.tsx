@@ -11,6 +11,8 @@ const STATUS_TONE: Record<string, string> = {
   HONEYPOT_SKIP: 'red',
   NON_LIVE_SKIP: 'muted', // in the entry band but NOT in the live market feed (simulated)
   RISK_PILL_SKIP: 'red',
+  ONCHAIN_SKIP: 'red', // on-chain risk FAIL (migrated coin)
+  ONCHAIN_UNKNOWN_SKIP: 'amber', // on-chain risk UNKNOWN (fail-closed)
   SMART_MONEY_SKIP: 'amber',
   TOO_YOUNG: 'amber',
   EXPIRED: 'muted',
@@ -22,6 +24,10 @@ const STATUS_TONE: Record<string, string> = {
 };
 
 const ACTION_TONE: Record<string, string> = { BUY: 'green', SELL: 'red', HOLD: 'amber', NO_TRADE: 'muted' };
+
+// On-chain risk (migrated coins): FAIL and UNKNOWN both block the entry.
+const ONCHAIN_TONE: Record<string, string> = { PASS: 'green', FAIL: 'red', UNKNOWN: 'amber', NOT_APPLICABLE: 'muted' };
+const ONCHAIN_CHECK_TONE: Record<string, string> = { PASS: 'green', FAIL: 'red', UNKNOWN: 'amber' };
 
 const statusTone = (status: string) => STATUS_TONE[status] ?? 'muted';
 const statusLabel = (status: string) => String(status || '').replace(/_/g, ' ');
@@ -102,7 +108,8 @@ export default function NewListingsPage() {
         <strong>New-Listing Desk (paper only).</strong> Entries fire only while a coin is ~{windowInfo.hours ?? 4}h old (entry band{' '}
         {entryBand.label}, configurable). Every launch is filtered in order: entry band → honeypot hard-skips (
         {(rules.honeypot?.rules ?? []).length || 8} rules + young-listing guard) → risk-pill ceiling (
-        {rules.riskPill?.maxRiskPill ?? 20}%) → <strong>DeepSeek review</strong> (BUY / HOLD / SELL / NO_TRADE - the sole
+        {rules.riskPill?.maxRiskPill ?? 20}%) → on-chain risk for migrated coins (mint/freeze authority, Token-2022 fee, top-holder
+        concentration, liquidity, buy+sell impact; FAIL = on-chain skip, UNKNOWN = fail-closed skip) → <strong>DeepSeek review</strong> (BUY / HOLD / SELL / NO_TRADE - the sole
         trade-analysis brain). Social momentum and smart-money flow are UNKNOWN (no verified feeds) and carry no weight.
         While DeepSeek is degraded the desk is FAIL-CLOSED: no entry is opened and the local heuristic verdict is advisory-only.
         Approved entries execute in the paper account only, with a{' '}
@@ -127,7 +134,8 @@ export default function NewListingsPage() {
           tone={Number(stats.candidates) > 0 ? 'pos' : undefined}
           sub={
             <span>
-              hard skips: honeypot {stats.honeypotSkips ?? skipCounts.honeypot ?? 0} · risk-pill {stats.riskPillSkips ?? 0} · DeepSeek degraded{' '}
+              hard skips: honeypot {stats.honeypotSkips ?? skipCounts.honeypot ?? 0} · risk-pill {stats.riskPillSkips ?? 0} · on-chain{' '}
+              {stats.onChainSkips ?? 0} (+{stats.onChainUnknownSkips ?? 0} unknown) · DeepSeek degraded{' '}
               {ai.degraded ? 'YES (fail-closed)' : 'no'}
             </span>
           }
@@ -185,6 +193,7 @@ export default function NewListingsPage() {
                   <th>Status</th>
                   <th>Honeypot</th>
                   <th className="right">Risk Pill</th>
+                  <th>On-chain</th>
                   <th>Smart Money</th>
                   <th>Social</th>
                   <th>DeepSeek</th>
@@ -200,6 +209,7 @@ export default function NewListingsPage() {
                   const aiRow = row.ai;
                   const pos = row.position;
                   const pillOver = Number(row.riskPill ?? 0) > Number(rules.riskPill?.maxRiskPill ?? 20);
+                  const oc = row.onChain ?? {};
                   return (
                     <tr
                       key={row.symbol}
@@ -248,6 +258,17 @@ export default function NewListingsPage() {
                       </td>
                       <td className={cx('right mono', pillOver ? 'neg' : '')}>
                         {fmtNum(row.riskPill ?? 0, 0)}%<div className="dim small">{row.riskPillKey}</div>
+                      </td>
+                      <td>
+                        <Badge tone={ONCHAIN_TONE[oc.state] ?? 'muted'}>{statusLabel(oc.state ?? 'UNKNOWN')}</Badge>
+                        {oc.notApplicable ? (
+                          <div className="dim small">simulated · no mint</div>
+                        ) : (
+                          <div className="dim small" title={oc.reason}>
+                            {oc.riskScore != null ? `score ${fmtNum(oc.riskScore, 1)}/${oc.riskScoreCeiling ?? 40}` : 'score n/a'}
+                            {oc.venue?.migrated ? ' · migrated' : ''}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <Badge tone="muted">{sm.verdict ?? 'UNKNOWN'}</Badge>
@@ -342,6 +363,9 @@ export default function NewListingsPage() {
                   </Badge>
                   <Badge tone={Number(detail.riskPill) > Number(rules.riskPill?.maxRiskPill ?? 20) ? 'red' : 'muted'}>
                     Risk pill {fmtNum(detail.riskPill, 0)}% ({detail.riskPillKey})
+                  </Badge>
+                  <Badge tone={ONCHAIN_TONE[detail.onChain?.state] ?? 'muted'}>
+                    On-chain {statusLabel(detail.onChain?.state ?? 'UNKNOWN')}
                   </Badge>
                   <Badge tone="muted">Smart money {detail.smartMoney?.verdict ?? 'UNKNOWN'}</Badge>
                   <Badge tone="muted">Social UNKNOWN</Badge>
@@ -439,6 +463,71 @@ export default function NewListingsPage() {
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+          </Panel>
+          <Panel
+            title={`On-chain Risk (migrated coins) - ${selected}`}
+            actions={
+              <>
+                <Badge tone={ONCHAIN_TONE[detail?.onChain?.state] ?? 'muted'}>{statusLabel(detail?.onChain?.state ?? 'UNKNOWN')}</Badge>
+                <span className="muted small">{detail?.onChain?.source ?? 'solana-rpc'}</span>
+              </>
+            }
+          >
+            {!detail ? (
+              <Empty>Loading on-chain risk…</Empty>
+            ) : !detail.onChain || detail.onChain.notApplicable ? (
+              <div className="small muted">{detail.onChain?.reason ?? 'No on-chain data for this listing.'}</div>
+            ) : (
+              <div className="stack-sm">
+                <div className="rowline">
+                  <Badge tone="cyan">{detail.onChain.venue?.label ?? 'venue approx'}</Badge>
+                  <Badge tone="amber">{detail.onChain.pumpMint?.label ?? 'mint approx'}</Badge>
+                  <Badge tone={detail.onChain.blocking ? 'red' : 'green'}>
+                    score {detail.onChain.riskScore != null ? `${fmtNum(detail.onChain.riskScore, 1)}/${detail.onChain.riskScoreCeiling ?? 40}` : 'n/a'}
+                  </Badge>
+                  <span className="mono dim small" title={detail.onChain.mint ?? ''}>
+                    {detail.onChain.mint ? `${String(detail.onChain.mint).slice(0, 6)}…${String(detail.onChain.mint).slice(-4)}` : 'mint n/a'}
+                  </span>
+                </div>
+                <div className="list">
+                  {(detail.onChain.checks ?? []).map((c: any) => (
+                    <div key={c.id} className="list-row">
+                      <Badge tone={ONCHAIN_CHECK_TONE[c.status] ?? 'muted'}>{c.status}</Badge>
+                      <span className="grow">
+                        <div className="small">
+                          {c.label ?? c.id}
+                          {c.kind === 'advisory' ? ' · advisory' : ''}
+                          {c.approx ? ' · approx' : ''}
+                        </div>
+                        <div className="dim small">{c.detail}</div>
+                      </span>
+                      <span className="mono dim small">{c.weight ? `${c.weight}w` : '—'}</span>
+                    </div>
+                  ))}
+                </div>
+                {detail.onChain.impact ? (
+                  <div className="small">
+                    <span className="muted">Buy/sell simulation (approx, clip {fmtNum(detail.onChain.impact.notionalUsd, 0)} USD):</span> buy{' '}
+                    {fmtNum(detail.onChain.impact.buyImpactPct, 2)}% · sell {fmtNum(detail.onChain.impact.sellImpactPct, 2)}% · round trip{' '}
+                    {fmtNum(detail.onChain.impact.roundTripPct, 2)}%
+                  </div>
+                ) : null}
+                {detail.onChain.concentration ? (
+                  <div className="small">
+                    <span className="muted">Concentration (approx LP-vault exclusion):</span> top1 {fmtNum(detail.onChain.concentration.top1Pct, 1)}% · top5{' '}
+                    {fmtNum(detail.onChain.concentration.top5Pct, 1)}% · top10 {fmtNum(detail.onChain.concentration.top10Pct, 1)}%
+                  </div>
+                ) : null}
+                <div className="small muted">
+                  LP lock/burn: UNKNOWN (no locker registry) - non-blocking. Creator wallet: UNKNOWN (no deployer feed) - advisory only. The venue and
+                  pump-mint labels are heuristics and the impact is a pool-depth model: only the mint account and the largest-account list are real
+                  JSON-RPC reads. FAIL and UNKNOWN both block a desk entry.
+                </div>
+                {detail.onChain.reason ? (
+                  <div className={cx('small', detail.onChain.blocking ? 'warn-text' : 'muted')}>{detail.onChain.reason}</div>
+                ) : null}
               </div>
             )}
           </Panel>

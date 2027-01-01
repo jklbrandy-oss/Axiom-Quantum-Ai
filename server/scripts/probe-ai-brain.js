@@ -361,6 +361,37 @@ await check('desk review context carries honest UNKNOWN placeholders (no simulat
   assert(!/simulated/i.test(JSON.stringify(ctx)), 'review context must not carry simulated inputs');
 });
 
+await check('review context carries the onChain block: simulated = NOT_APPLICABLE, real mint unread = UNKNOWN', () => {
+  const base = {
+    symbol: listing.symbol,
+    listing,
+    honeypot: HONEYPOT_OK,
+    social: social.evaluateSocial({ listing }),
+    smartMoney: smart.getSmartMoneySignal(listing.symbol),
+    market: {},
+  };
+  // No resolved live pair -> simulated listing -> no on-chain claim is made.
+  const simCtx = deepSeek.buildReviewContext(base);
+  assertEqual(simCtx.onChain.state, 'NOT_APPLICABLE');
+  assertEqual(simCtx.onChain.blocking, false);
+  assertEqual(simCtx.onChain.checks.length, 0);
+  // A resolved live pair with no read yet must never be optimistically PASS.
+  const liveCtx = deepSeek.buildReviewContext({ ...base, ticker: { symbol: listing.symbol, live: true, mint: 'ProbeMint1111111111111111111111111111111pump', dexId: 'pumpswap', price: 0.01, liquidity: 60_000 } });
+  assertEqual(liveCtx.onChain.state, 'UNKNOWN');
+  assertEqual(liveCtx.onChain.blocking, true);
+  assert(/NOT chain reads/.test(liveCtx.onChain.note), 'the context must state that approx fields are not chain reads');
+});
+
+await check('brainStatus exposes the on-chain risk engine block', () => {
+  const s = brain.brainStatus();
+  assert(s.onChain && s.onChain.engine === 'on-chain-risk', 'brainStatus.onChain must be the on-chain risk engine');
+  assertEqual(s.onChain.failClosed, true);
+  assertEqual(s.onChain.thresholds.maxRiskScore, 40);
+  assertEqual(s.onChain.thresholds.minLiquidityUsd, 15_000);
+  assertEqual(s.onChain.advisory.join(','), 'creator_advisory');
+  assertNoSecretMaterial(s.onChain);
+});
+
 await check('quant score: 3-factor renormalisation, no whale term', () => {
   const w = scanner.QUANT_WEIGHTS;
   assertEqual(Number((w.liquidity + w.momentum + w.volatility).toFixed(4)), 1, 'renormalised weights must sum to 1');

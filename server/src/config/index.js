@@ -46,6 +46,14 @@ export function normalizeAiProvider(value, fallback = 'heuristic') {
   return AI_PROVIDER_IDS.includes(fb) ? fb : 'heuristic';
 }
 
+// Provider pinned by the deployment environment. Both AXIOM_AI_PROVIDER and the
+// shorter AXIOM_PROVIDER alias are accepted; only a RECOGNISED provider id
+// counts as pinned (a typo must not override a working stored setting).
+const AI_PROVIDER_ENV_RAW = String(process.env.AXIOM_AI_PROVIDER || process.env.AXIOM_PROVIDER || '')
+  .trim()
+  .toLowerCase();
+const AI_PROVIDER_FROM_ENV = AI_PROVIDER_IDS.includes(AI_PROVIDER_ENV_RAW);
+
 // ---------------------------------------------------------------------------
 // Data directory (where the SQLite file lives).
 // AXIOM_DATA_DIR is honoured whenever it is actually writable (a Render
@@ -188,10 +196,15 @@ export const config = {
     slippageBps: toNum(process.env.AXIOM_SLIPPAGE_BPS, 5),
   },
   ai: {
-    // AXIOM_AI_PROVIDER only seeds the FIRST boot: the stored settings row
-    // `ai.provider` is the runtime source of truth (services/settings.js
-    // getAiSettings + services/aiIntelligence.js describeIntelligence).
-    provider: normalizeAiProvider(process.env.AXIOM_AI_PROVIDER || 'heuristic'),
+    // AXIOM_AI_PROVIDER (alias: AXIOM_PROVIDER) is authoritative at BOOT: the
+    // stored settings row `ai.provider` is what runs at runtime (services/
+    // settings.js getAiSettings + services/aiIntelligence.js
+    // describeIntelligence), but an explicit env value is re-applied on every
+    // start (applyAiProviderEnv) so a row left behind by an older deploy - or a
+    // wiped ephemeral database - cannot silently revert the deploy.
+    provider: AI_PROVIDER_FROM_ENV ? AI_PROVIDER_ENV_RAW : 'heuristic',
+    // True when the deploy pinned a RECOGNISED provider id in the environment.
+    providerFromEnv: AI_PROVIDER_FROM_ENV,
     model: process.env.AXIOM_AI_MODEL || '',
     apiKeyConfigured: Boolean(process.env.DEEPSEEK_API_KEY || process.env.AXIOM_AI_API_KEY),
     deepseek: {

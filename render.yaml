@@ -25,16 +25,20 @@ services:
     # Run the server file directly from the repo root. No `npm start` workspace
     # hop, so the start path cannot depend on a workspace cwd.
     startCommand: node server/src/server.js
-    # No `disk:` here on purpose. A Persistent Disk only exists when it is
-    # attached to the service in the dashboard AND the instance is paid; this
-    # blueprint entry alone does not mount it. Without the attachment
-    # /var/data does not exist, /var is root-owned and the unprivileged app
-    # user gets EACCES from `mkdir /var/data` (that broke the start command).
-    # The SQLite file therefore defaults to <repo>/data, always writable.
-    # To persist the paper state across deploys/restarts, add a disk from the
-    # service's Disk page (paid instance) with mount path
-    # /opt/render/project/src/data - the same path as the default, so no env
-    # var or code change is needed.
+    # Persistent Disk. The SQLite file (<repo>/data/axiom-quantum.db) holds the
+    # settings rows (ai.provider, thresholds), the paper book and the desk
+    # state. Without a disk every restart/redeploy starts from an EMPTY
+    # database, so anything changed in the dashboard snaps back to the env
+    # defaults - which is what made "AI Analyst Provider = deepseek" revert to
+    # heuristic on refresh after a restart.
+    # mountPath MUST stay /opt/render/project/src/data == <repo>/data, so no
+    # AXIOM_DATA_DIR env var is needed. Starter (paid) is required for a disk.
+    # If the disk was attached by hand in the dashboard, make sure it uses this
+    # same mountPath before syncing the blueprint.
+    disk:
+      name: axiom-quantum-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
     envVars:
       # --- runtime ---------------------------------------------------------
       - key: NODE_VERSION
@@ -71,6 +75,8 @@ services:
       - key: AXIOM_MARKET_DATA_PROVIDER
         value: dexscreener # keyless public API (DEX Screener)
       # --- AI approval layer ----------------------------------------------
+      # Re-applied at boot: an explicit provider here wins over the stored
+      # settings row (AXIOM_PROVIDER is accepted as a shorter alias).
       - key: AXIOM_AI_PROVIDER
         value: deepseek
       - key: DEEPSEEK_MODEL

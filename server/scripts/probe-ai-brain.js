@@ -25,6 +25,10 @@ import path from 'node:path';
 // --- environment must be fixed BEFORE config/index.js is imported ----------
 const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-brain-probe-'));
 process.env.AXIOM_DATA_DIR = tmpDataDir;
+// Pin the provider here so the probe is hermetic: config/index.js treats an
+// explicit AXIOM_AI_PROVIDER as authoritative at boot (applyAiProviderEnv).
+process.env.AXIOM_AI_PROVIDER = 'deepseek';
+process.env.AXIOM_PROVIDER = '';
 process.env.DEEPSEEK_MODEL = 'deepseek-chat';
 process.env.DEEPSEEK_MAX_RETRIES = '0';
 process.env.DEEPSEEK_TIMEOUT_MS = '2000';
@@ -281,6 +285,19 @@ await check('scanner gate is fail-closed while degraded', () => {
   assert(/DeepSeek-unverified/.test(gate.note), `gate note must say DeepSeek-unverified: ${gate.note}`);
   assertEqual(gate.ai.provider, 'degraded');
   process.env.DEEPSEEK_API_KEY = 'probe-dummy-key';
+});
+
+await check('AXIOM_AI_PROVIDER is re-applied at boot and reported as the provider source', () => {
+  // A stored row left on 'heuristic' by an older deploy must not survive a boot
+  // when the deployment environment asks for something else.
+  settings.setSetting('ai', { provider: 'heuristic', autoInsights: true });
+  assertEqual(settings.getAiSettings().provider, 'heuristic'); // runtime: the stored row wins
+  assertEqual(settings.getAiSettings().providerSource, 'settings');
+  assertEqual(settings.applyAiProviderEnv(), 'deepseek'); // boot: env re-asserts
+  assertEqual(settings.getAiSettings().provider, 'deepseek');
+  assertEqual(settings.getAiSettings().providerSource, 'env');
+  assertEqual(settings.applyAiProviderEnv(), null); // idempotent
+  assertEqual(settings.getSettings().ai.provider, 'deepseek');
 });
 
 await check('ai.provider=heuristic does NOT bypass the DeepSeek brain', () => {

@@ -17,7 +17,7 @@ type FieldDef = {
 
 const FIELDS: FieldDef[] = [
   { path: 'autoTrade', label: 'Auto Trade', kind: 'toggle', hint: 'Engine executes qualified signals on the paper account' },
-  { path: 'ai.provider', label: 'AI Analyst Provider', kind: 'select', options: ['deepseek', 'heuristic'], hint: 'deepseek = DeepSeek analyst (confirm-or-veto + insights) with local fallback when the key is missing · heuristic = deterministic local analyst, no external calls' },
+  { path: 'ai.provider', label: 'AI Analyst Provider', kind: 'select', options: ['deepseek', 'heuristic'], hint: 'deepseek = DeepSeek analyst (confirm-or-veto + insights) with local fallback when the key is missing · heuristic = deterministic local analyst, no external calls · an AXIOM_AI_PROVIDER set in the deploy environment overrides this on every restart' },
   { path: 'ai.autoInsights', label: 'Auto Insights', kind: 'toggle', hint: 'Generate analyst notes on every tick (DeepSeek when active, local heuristic otherwise)' },
   { path: 'engine.buyThreshold', label: 'Buy Threshold', kind: 'number', step: 0.05, hint: 'Composite score at or above → BUY bias' },
   { path: 'engine.sellThreshold', label: 'Sell Threshold', kind: 'number', step: 0.05, hint: 'Composite score at or below → SELL bias' },
@@ -230,6 +230,8 @@ export default function SettingsPage() {
               <dd className="mono">{intelligence.provider ?? '—'}</dd>
               <dt>Requested</dt>
               <dd className="mono">{intelligence.requestedProvider ?? '—'}</dd>
+              <dt>Requested source</dt>
+              <dd className="mono">{intelligence.providerSource ?? 'settings'}</dd>
               <dt>Model</dt>
               <dd className="mono">{intelligence.model ?? '—'}</dd>
               <dt>Mode</dt>
@@ -243,6 +245,12 @@ export default function SettingsPage() {
               <dt>Last error</dt>
               <dd className="mono">{analystCache.lastError ? `${analystCache.lastErrorCode ?? 'ERROR'} · ${analystCache.lastError}` : '—'}</dd>
             </dl>
+            {intelligence.providerSource === 'env' ? (
+              <div className="dim small" style={{ marginTop: 8 }}>
+                AXIOM_AI_PROVIDER is set in the deployment environment, so {intelligence.requestedProvider ?? 'the env provider'} is
+                re-applied on every restart. Change the env var to pin a different provider permanently.
+              </div>
+            ) : null}
             {intelligence.note ? <div className="dim small" style={{ marginTop: 8 }}>{intelligence.note}</div> : null}
             {intelligence.fallback && intelligence.fallbackReason ? (
               <div className="dim small" style={{ marginTop: 4 }}>Fallback reason: {intelligence.fallbackReason}</div>

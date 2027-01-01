@@ -181,6 +181,7 @@ export function seedDefaults() {
     setSetting(key, key === 'autoTrade' ? config.engine.autoTrade : value);
   }
   migrateSettings();
+  applyAiProviderEnv();
 }
 
 // Keys added to the shipped defaults AFTER a settings row was already stored
@@ -262,15 +263,32 @@ export function getDeepSeekConfig() {
   return { ...DEFAULT_DEEPSEEK_CONFIG, ...getSetting('deepSeek', DEFAULT_DEEPSEEK_CONFIG) };
 }
 
-// Runtime AI provider selection. The stored settings row wins; the env value
-// (AXIOM_AI_PROVIDER) only seeds the default row on first boot. Unknown stored
-// values degrade to the env/default provider instead of throwing.
+// An explicitly configured AXIOM_AI_PROVIDER (alias AXIOM_PROVIDER) wins over a
+// stored settings row on EVERY boot. Without this a row seeded by an older
+// deploy - or a wiped ephemeral database on a host without a persistent disk -
+// silently kept the app on 'heuristic' while the deployment environment asked
+// for 'deepseek'. Returns the provider it forced, or null when nothing changed.
+export function applyAiProviderEnv() {
+  if (!config.ai.providerFromEnv) return null;
+  const current = getSetting('ai', DEFAULT_SETTINGS.ai);
+  if (current && current.provider === config.ai.provider) return null;
+  setSetting('ai', { ...DEFAULT_SETTINGS.ai, ...(current || {}), provider: config.ai.provider });
+  return config.ai.provider;
+}
+
+// Runtime AI provider selection. At runtime the stored settings row wins (the
+// Settings select may change it until the next boot); applyAiProviderEnv()
+// re-asserts an explicitly configured env provider at boot. providerSource
+// reports which of the two is actually in effect. Unknown stored values degrade
+// to the env/default provider instead of throwing.
 export function getAiSettings() {
   const merged = { ...DEFAULT_SETTINGS.ai, ...getSetting('ai', DEFAULT_SETTINGS.ai) };
+  const provider = normalizeAiProvider(merged.provider, config.ai.provider);
   return {
     ...merged,
-    provider: normalizeAiProvider(merged.provider, config.ai.provider),
+    provider,
     autoInsights: merged.autoInsights !== false,
+    providerSource: config.ai.providerFromEnv && provider === config.ai.provider ? 'env' : 'settings',
   };
 }
 

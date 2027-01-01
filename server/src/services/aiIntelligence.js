@@ -200,7 +200,11 @@ function safeAiSettings() {
   try {
     return getAiSettings();
   } catch {
-    return { provider: normalizeAiProvider(config.ai.provider), autoInsights: true };
+    return {
+      provider: normalizeAiProvider(config.ai.provider),
+      autoInsights: true,
+      providerSource: config.ai.providerFromEnv ? 'env' : 'settings',
+    };
   }
 }
 
@@ -217,10 +221,12 @@ function intelligenceNote(status, aiSettings) {
 }
 
 /**
- * Truthful description of what is actually running right now. The stored
- * settings row `ai.provider` wins over the AXIOM_AI_PROVIDER env seed, and a
- * missing key / tripped circuit breaker is reported as a heuristic fallback
- * instead of claiming an external model is live.
+ * Truthful description of what is actually running right now. An explicitly
+ * configured AXIOM_AI_PROVIDER (alias AXIOM_PROVIDER) is re-applied at boot and
+ * reported as providerSource='env'; otherwise the stored settings row
+ * `ai.provider` wins (providerSource='settings'). A missing key / tripped
+ * circuit breaker is reported as a heuristic fallback instead of claiming an
+ * external model is live.
  */
 export function describeIntelligence() {
   const aiSettings = safeAiSettings();
@@ -228,6 +234,7 @@ export function describeIntelligence() {
   return {
     provider: status.provider,
     requestedProvider: status.requestedProvider,
+    providerSource: aiSettings.providerSource ?? 'settings',
     model: status.model,
     mode: status.mode,
     externalConfigured: status.externalConfigured,

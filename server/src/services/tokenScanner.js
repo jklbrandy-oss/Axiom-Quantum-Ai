@@ -109,6 +109,14 @@ export function buildScan({ ticker, snapshot, config = getScannerConfig() }) {
   };
 }
 
+// token_scans.whale_score is declared NOT NULL DEFAULT 0 (schema v1) and there
+// is no verified whale-flow feed, so whaleScore() returns null (UNKNOWN). The
+// column therefore stores 0 as an explicit "no data" placeholder: binding the
+// null directly raised "NOT NULL constraint failed: token_scans.whale_score" on
+// every tick (DEFAULT only applies when the column is omitted), which aborted
+// runTick() before anything was persisted and left the scanner empty.
+export const WHALE_SCORE_PLACEHOLDER = 0;
+
 export function saveScans(scans) {
   const now = Date.now();
   transaction(() => {
@@ -125,7 +133,8 @@ export function saveScans(scans) {
            quant_score = excluded.quant_score, risk_level = excluded.risk_level, status = excluded.status, data = excluded.data`,
         [
           s.symbol, s.ts ?? now, s.price, s.change1h, s.change24h, s.volume24h, s.liquidity, s.marketCap, s.volatility, s.rsi,
-          s.trend, s.liquidityScore, s.momentumScore, s.volatilityScore, s.whaleScore, s.quantScore, s.riskLevel, s.status,
+          s.trend, s.liquidityScore, s.momentumScore, s.volatilityScore,
+          s.whaleScore ?? WHALE_SCORE_PLACEHOLDER, s.quantScore, s.riskLevel, s.status,
           JSON.stringify(s.data ?? {}),
         ]
       );
@@ -164,7 +173,9 @@ export function mapScan(row) {
     liquidityScore: row.liquidity_score,
     momentumScore: row.momentum_score,
     volatilityScore: row.volatility_score,
-    whaleScore: row.whale_score,
+    // UNKNOWN on read: the column only ever holds the 0 placeholder (no verified
+    // whale-flow feed), so the API never reports a fabricated whale number.
+    whaleScore: row.whale_score > 0 ? row.whale_score : null,
     quantScore: row.quant_score,
     riskLevel: row.risk_level,
     status: row.status,

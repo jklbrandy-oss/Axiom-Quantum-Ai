@@ -50,6 +50,38 @@ async function dynamicChecks() {
   return results;
 }
 
+// The scanner must actually PERSIST its rows, not merely answer 200 with the
+// right keys: a NOT NULL write failure on token_scans.whale_score left
+// /api/scanner returning { scans: [], counts: {0,0,0} } and the key-only check
+// above still passed. Waits briefly so a just-started engine can tick.
+async function scannerPersistenceCheck({ attempts = 6, waitMs = 1000 } = {}) {
+  let last = 'no attempt made';
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const res = await fetch(BASE + '/api/scanner');
+      const body = await res.json().catch(() => null);
+      const scans = Array.isArray(body?.scans) ? body.scans : [];
+      const counts = body?.counts ?? {};
+      const counted = (counts.qualified ?? 0) + (counts.watch ?? 0) + (counts.avoid ?? 0);
+      const complete = scans.every((s) => s && s.symbol && s.status && typeof s.quantScore === 'number');
+      const ok = res.ok && scans.length > 0 && counted === scans.length && complete;
+      const line =
+        `SCANNER persistence -> ${scans.length} row(s), counts qualified=${counts.qualified ?? 0} ` +
+        `watch=${counts.watch ?? 0} avoid=${counts.avoid ?? 0}`;
+      if (ok) {
+        console.log(`PASS ${line}`);
+        return true;
+      }
+      last = line;
+    } catch (error) {
+      last = `SCANNER persistence -> ${error.message}`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  console.log(`FAIL ${last}`);
+  return false;
+}
+
 async function run() {
   let failed = 0;
   const all = [...checks];
@@ -79,6 +111,7 @@ async function run() {
       console.log(`FAIL ${check.method} ${check.path} -> ${error.message}`);
     }
   }
+  if (!(await scannerPersistenceCheck())) failed += 1;
   console.log(failed === 0 ? '\nAll API smoke checks passed.' : `\n${failed} smoke check(s) failed.`);
   process.exit(failed === 0 ? 0 : 1);
 }

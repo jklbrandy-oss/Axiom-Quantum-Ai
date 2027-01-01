@@ -48,6 +48,11 @@ let lastRpcError = null; // last reported Solana RPC error (avoids repeat logs)
 let axiomStateNoted = false; // one-shot flag for the first Axiom price-fallback log
 let lastAxiomLive = null; // last reported Axiom feed health (null = never reported)
 let lastAxiomError = null; // last reported Axiom error (avoids repeat logs)
+// Throttle for the tick-failure activity log. The previous check compared
+// Date.now() against state.lastErrorAt, which had just been assigned on the
+// line above, so it was always ~0 and no tick failure was ever logged (the
+// NOT NULL scanner write error stayed invisible outside /api/engine.lastError).
+let lastTickErrorLogAt = 0;
 
 // Active market-data provider id: runtime setting `engine.dataSource`
 // ('dexscreener' keyless by default, or 'simulated'), falling back to config
@@ -709,7 +714,8 @@ export function runTick() {
   } catch (error) {
     state.lastError = error.message;
     state.lastErrorAt = Date.now();
-    if (Date.now() - state.lastErrorAt > 10_000) {
+    if (Date.now() - lastTickErrorLogAt > 10_000) {
+      lastTickErrorLogAt = Date.now();
       logEvent({ level: 'error', category: 'engine', message: `Tick failed: ${error.message}`, meta: { stack: error.stack?.split('\n').slice(0, 3) } });
     }
     return null;

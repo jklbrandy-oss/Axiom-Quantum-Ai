@@ -13,6 +13,7 @@ import { getOpenPositionRows } from '../services/paperTrading.js';
 import { describeIntelligence } from '../services/aiIntelligence.js';
 import { getAnalystStatus, listAiDecisions, reviewSignalNow } from '../services/aiAnalyst.js';
 import { listAiProviders } from '../services/aiProviders.js';
+import { brainStatus } from '../services/tradeBrain.js';
 import { logEvent } from '../core/activity.js';
 import { wrap, requireSymbol, int, httpError } from './helpers.js';
 
@@ -24,6 +25,7 @@ router.get(
     res.json({
       intelligence: describeIntelligence(),
       analyst: getAnalystStatus(),
+      tradeAnalysis: brainStatus(),
       providers: listAiProviders(),
       selected: getAiSettings(),
       paperOnly: true,

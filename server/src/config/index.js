@@ -201,6 +201,14 @@ export const config = {
       retries: Math.min(3, Math.max(0, toInt(process.env.DEEPSEEK_MAX_RETRIES, 2))),
       backoffMs: Math.min(3000, Math.max(100, toInt(process.env.DEEPSEEK_BACKOFF_MS, 400))),
     },
+    // Trade-analysis brain policy (services/tradeBrain.js). DeepSeek is the sole
+    // AI trade-analysis brain for the desk + scanner. FAIL-CLOSED by default:
+    // while DeepSeek is degraded (missing key, 401/402/429, timeout, invalid
+    // JSON) no entry is opened and the local heuristic verdict is advisory-only.
+    // AXIOM_AI_FALLBACK_ON_DEGRADED=true is the only escape hatch (logged).
+    tradeBrain: {
+      fallbackOnDegraded: toBool(process.env.AXIOM_AI_FALLBACK_ON_DEGRADED, false),
+    },
     // Scanner/analyst overlay (paper-only). The budget + cache keep the LLM off
     // the hot tick path: at most maxSymbolsPerTick calls per tick, at most
     // maxCallsPerMinute overall, one call per symbol per ttlMinutes.

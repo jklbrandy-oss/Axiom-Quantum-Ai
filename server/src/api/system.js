@@ -5,6 +5,7 @@ import { getEngineStatus, startEngine, stopEngine, runTick } from '../services/t
 import { recentEvents } from '../core/activity.js';
 import { describeIntelligence } from '../services/aiIntelligence.js';
 import { getAnalystStatus } from '../services/aiAnalyst.js';
+import { brainStatus } from '../services/tradeBrain.js';
 import { wrap, int } from './helpers.js';
 
 const router = Router();
@@ -32,6 +33,10 @@ router.get(
       // deploy can be verified without opening the dashboard.
       intelligence: describeIntelligence(),
       analyst: getAnalystStatus(),
+      // DeepSeek trade-analysis brain status (single AI decision layer):
+      // brain/provider/model/degraded/degradeReason/calls/successes/failures/
+      // lastError/lastErrorCode/lastSuccessAt/bySurface{desk,scanner}/budget.
+      tradeAnalysis: brainStatus(),
       ts: Date.now(),
     });
   })

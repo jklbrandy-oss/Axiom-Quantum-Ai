@@ -10,6 +10,7 @@ import { riskSnapshot } from '../services/riskManager.js';
 import { getWhaleSummary, getAllFlows } from '../services/whaleTracker.js';
 import { getInsights, computeRegime, describeIntelligence, getInsightWriterStatus } from '../services/aiIntelligence.js';
 import { getAnalystStatus, listAiDecisions } from '../services/aiAnalyst.js';
+import { brainStatus } from '../services/tradeBrain.js';
 import { getStrategyConfigs } from '../services/registry.js';
 import { recentEvents } from '../core/activity.js';
 import { wrap } from './helpers.js';
@@ -70,8 +71,13 @@ router.get(
       ai: {
         insightWriter: getInsightWriterStatus(),
         analyst: getAnalystStatus(),
+        // DeepSeek trade-analysis brain: brain/provider/model/degraded/
+        // degradeReason/calls/successes/failures/lastError/bySurface/budget.
+        tradeAnalysis: brainStatus(),
         decisions: listAiDecisions(5),
       },
+      // Whales / flows are a labelled SIMULATOR (display only, never used in a
+      // trade decision - decision-grade flow is UNKNOWN).
       whales: getWhaleSummary(),
       flows: getAllFlows().slice(0, 6),
       risk: {

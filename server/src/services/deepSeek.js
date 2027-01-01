@@ -1,15 +1,29 @@
 // DeepSeek AI approval layer for the new-listing desk.
 //
-// Every candidate trade is reviewed by DeepSeek and must come back as
-// BUY / SELL / HOLD / NO_TRADE. When no DeepSeek API key is configured (or
-// the request fails) the module degrades to a deterministic local heuristic
-// reviewer that applies the exact same rule book, so the desk never stalls.
+// Every candidate trade is reviewed by DeepSeek (the sole trade-analysis brain,
+// services/tradeBrain.js) and must come back as BUY / SELL / HOLD / NO_TRADE in
+// strict JSON. When DeepSeek is unavailable (missing key, 401/402/429, timeout,
+// invalid JSON) the module records an EXPLICIT degraded verdict: the local
+// heuristic reviewer still produces an advisory opinion, but the verdict is
+// marked degenerated (degraded: true + degradeReason) and FAIL-CLOSED
+// (executable: false) so it can never open or close a paper position.
+//
+// Inputs that are not really available (social momentum, smart-money wallet
+// flow) are passed as honest UNKNOWN placeholders - never simulated numbers.
 //
 // The API key is read from the environment only and is never persisted,
 // logged or returned by the API.
 import { execute, query, queryOne } from '../db/index.js';
 import { config } from '../config/index.js';
 import { deepseekChatJson, parseStructuredJson, deepSeekKey, deepseekModel, normalizeAiProvider, transportStatus, aiProviderStatus } from './aiProviders.js';
+import {
+  brainStatus,
+  degradeReasonNow,
+  executionAllowed,
+  logDegraded,
+  noteBrainCall,
+  validateVerdict,
+} from './tradeBrain.js';
 
 export const DEEPSEEK_ACTIONS = ['BUY', 'SELL', 'HOLD', 'NO_TRADE'];
 
@@ -49,11 +63,15 @@ export function getDeepSeekStatus() {
   const key = apiKey();
   const generalRequested = selectedGeneralProvider();
   const general = aiProviderStatus({ requested: generalRequested });
+  const degradeReason = degradeReasonNow();
+  const degraded = Boolean(degradeReason);
   return {
     provider: 'deepseek',
     configured: Boolean(key),
     model: deepseekModel(),
-    mode: key ? 'live' : 'heuristic',
+    mode: degraded ? 'degraded' : 'live',
+    degraded,
+    degradeReason,
     endpoint: config.ai.deepseek.endpoint,
     generalAiProvider: generalRequested,
     generalAi: {
@@ -62,10 +80,11 @@ export function getDeepSeekStatus() {
       fallback: general.fallback,
       fallbackReason: general.fallbackReason,
     },
+    tradeAnalysis: brainStatus(),
     transport: transportStatus(),
-    note: key
-      ? 'DeepSeek API key detected in the environment - live approval enabled with heuristic fallback on error.'
-      : 'No DeepSeek API key configured - deterministic local heuristic reviewer is used (BUY / SELL / HOLD / NO_TRADE).',
+    note: degraded
+      ? `DeepSeek degraded (${degradeReason}) - FAIL-CLOSED: no paper entry is opened; the local heuristic reviewer is advisory-only and logged.`
+      : 'DeepSeek API key detected in the environment - DeepSeek is the sole trade-analysis brain (structured JSON, validated).',
   };
 }
 
@@ -90,45 +109,69 @@ export function buildReviewContext({ symbol, listing, honeypot, social, smartMon
       blockers: honeypot?.blockers ?? [],
     },
     social: {
-      qualifies: Boolean(social?.qualifies),
-      score: social?.score ?? 0,
-      bonusPct: social?.bonusPct ?? 0,
-      mentions1h: social?.mentions1h ?? 0,
-      velocityPct: social?.velocityPct ?? 0,
-      sentiment: social?.sentiment ?? 50,
+      // No verified social feed is connected: mentions / velocity / sentiment are
+      // UNKNOWN and excluded from the decision (never simulated numbers).
+      available: false,
+      source: 'UNKNOWN',
+      qualifies: false,
+      score: null,
+      bonusPct: 0,
+      mentions1h: null,
+      velocityPct: null,
+      sentiment: null,
+      note: 'Social momentum is UNKNOWN (no verified social feed) - excluded from the decision',
     },
     smartMoney: {
-      verdict: smartMoney?.verdict ?? 'NEUTRAL',
-      skip: Boolean(smartMoney?.skip),
-      netUsd: smartMoney?.netUsd ?? 0,
-      walletsAccumulating: smartMoney?.walletsAccumulating ?? 0,
-      walletsDistributing: smartMoney?.walletsDistributing ?? 0,
-      bonusPct: smartMoney?.bonusPct ?? 0,
+      // No verified smart-money wallet feed is connected: flow is UNKNOWN.
+      available: false,
+      source: 'UNKNOWN',
+      verdict: 'UNKNOWN',
+      skip: false,
+      netUsd: null,
+      walletsAccumulating: null,
+      walletsDistributing: null,
+      bonusPct: 0,
+      note: 'Smart-money flow is UNKNOWN (no verified wallet feed) - excluded from the decision',
     },
     position: position
       ? { id: position.id, qty: position.qty, entryPrice: position.entry_price ?? position.entryPrice, stopLoss: position.stop_loss ?? position.stopLoss, pnlPct: position.pnlPct ?? null }
       : null,
   };
 }
-function finalize({ action, confidence, rationale, checks, provider, model, fallback = false, latencyMs = 0 }) {
-  return { action, confidence: round1(clamp(confidence)), rationale, checks, provider, model, fallback, latencyMs };
+function finalize({ action, confidence, rationale, checks, provider, model, fallback = false, latencyMs = 0, degraded = false, degradeReason = null }) {
+  return {
+    action,
+    confidence: round1(clamp(confidence)),
+    rationale,
+    checks,
+    provider,
+    model,
+    fallback,
+    latencyMs,
+    degraded: Boolean(degraded),
+    degradeReason: degradeReason ?? null,
+    executable: degraded ? executionAllowed({ action, provider, degraded, degradeReason }) : provider === 'deepseek',
+  };
 }
 
-// Deterministic local reviewer: same rule book as the DeepSeek prompt.
+// Deterministic local reviewer. ADVISORY ONLY: it runs when DeepSeek is
+// degraded and can never execute a trade (tradeBrain.executionAllowed is
+// fail-closed). It deliberately uses ONLY real inputs (honeypot result, price
+// momentum, liquidity, position PnL); social / smart-money inputs are UNKNOWN
+// and carry no weight.
 export function heuristicReview({ ctx, config: partial = {} }) {
   const cfg = { ...DEFAULT_DEEPSEEK_CONFIG, ...partial };
   const checks = [];
   const add = (rule, passed, detail) => checks.push({ rule, passed, detail });
   const h = ctx.honeypot;
-  const sm = ctx.smartMoney;
 
   add(
     'honeypot_filter',
     h.passed,
     h.passed ? `All ${h.ruleCount} honeypot checks passed${h.youngListing ? ' + young-listing guard' : ''}` : `Hard skip: ${h.blockers.join('; ')}`
   );
-  add('smart_money_flow', !sm.skip, sm.skip ? `Cohort net selling ($${sm.netUsd}) - SKIP` : `Verdict ${sm.verdict} (net $${sm.netUsd}, ${sm.walletsAccumulating} buying / ${sm.walletsDistributing} selling)`);
-  add('social_monitor', ctx.social.qualifies, ctx.social.qualifies ? `Social bonus +${ctx.social.bonusPct}% (${ctx.social.mentions1h} mentions/h, ${ctx.social.sentiment} sentiment)` : `No social bonus (score ${ctx.social.score})`);
+  add('smart_money_feed', false, 'Smart-money flow is UNKNOWN (no verified wallet feed) - excluded from the decision');
+  add('social_feed', false, 'Social momentum is UNKNOWN (no verified social feed) - excluded from the decision');
 
   // Hard skip: honeypot rules are absolute.
   if (!h.passed) {
@@ -145,11 +188,11 @@ export function heuristicReview({ ctx, config: partial = {} }) {
   // Open position: the ladder manages exits, the reviewer only flags danger.
   if (ctx.position) {
     const pnlPct = Number(ctx.position.pnlPct ?? 0);
-    if (sm.skip || pnlPct <= -2.5) {
+    if (pnlPct <= -2.5) {
       return finalize({
         action: 'SELL',
-        confidence: sm.skip ? 84 : 74,
-        rationale: `Exit ${ctx.symbol}: ${sm.skip ? 'smart-money cohort is distributing' : `position is ${pnlPct.toFixed(2)}% against entry and below the emergency review line`}.`,
+        confidence: 74,
+        rationale: `Exit ${ctx.symbol}: position is ${pnlPct.toFixed(2)}% against entry and below the emergency review line.`,
         checks,
         provider: 'heuristic',
         model: 'axiom-deepseek-heuristic',
@@ -158,74 +201,55 @@ export function heuristicReview({ ctx, config: partial = {} }) {
     return finalize({
       action: 'HOLD',
       confidence: 62,
-      rationale: `${ctx.symbol} position is ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%. No smart-money distribution detected - the 1.5/3.0/4.5% take-profit ladder and trailing stop manage the exit.`,
+      rationale: `${ctx.symbol} position is ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%. The 1.5/3.0/4.5% take-profit ladder and trailing stop manage the exit.`,
       checks,
       provider: 'heuristic',
       model: 'axiom-deepseek-heuristic',
     });
   }
 
-  // Flat: smart-money net sellers are an unconditional skip.
-  if (sm.skip) {
-    return finalize({
-      action: 'NO_TRADE',
-      confidence: 86,
-      rationale: `Smart money is net selling ${ctx.symbol} (net $${sm.netUsd}, ${sm.walletsDistributing} wallets distributing). Desk rule: SKIP net-sold launches.`,
-      checks,
-      provider: 'heuristic',
-      model: 'axiom-deepseek-heuristic',
-    });
-  }
-
-  // Conviction build: momentum + liquidity base, then the +10% / +15% rules.
+  // Conviction build: momentum + liquidity only. Social and smart-money inputs
+  // are UNKNOWN (no verified feed), so they are not part of the score.
   let base = 54;
   const momentum = clamp(ctx.changeSinceListingPct, -20, 20);
   const momentumAdj = clamp(momentum * 1.3, -16, 16);
   const liquidityAdj = clamp((Math.log10(Math.max(1, ctx.liquidity || 1)) - 5.2) * 7, 0, 9);
   base += momentumAdj + liquidityAdj;
   if (h.youngListing) base -= 4;
-  const socialMult = 1 + (ctx.social.qualifies ? ctx.social.bonusPct : 0) / 100;
-  const smartMult = 1 + (sm.verdict === 'ACCUMULATING' ? sm.bonusPct : 0) / 100;
-  const confidence = clamp(base * socialMult * smartMult);
+  const confidence = clamp(base);
   add('momentum', momentum >= 0, `Price ${momentum >= 0 ? '+' : ''}${round1(ctx.changeSinceListingPct)}% vs listing (adj ${momentumAdj >= 0 ? '+' : ''}${round1(momentumAdj)})`);
   add('liquidity', liquidityAdj > 0, `Liquidity $${Math.round((ctx.liquidity || 0) / 1000)}K (adj +${round1(liquidityAdj)})`);
-  add('confidence_rules', socialMult > 1 || smartMult > 1, `Base ${round1(base)} x social ${socialMult.toFixed(2)} x smart-money ${smartMult.toFixed(2)} = ${round1(confidence)}`);
+  add('confidence_rules', false, `Base ${round1(base)} (momentum + liquidity only; social/smart-money UNKNOWN, no multipliers)`);
 
   let action = 'NO_TRADE';
   if (confidence >= cfg.buyThreshold) action = 'BUY';
   else if (confidence >= cfg.holdThreshold) action = 'HOLD';
   const rationale =
     action === 'BUY'
-      ? `BUY ${ctx.symbol} approved at ${round1(confidence)} confidence: clean honeypot record, ${sm.verdict.toLowerCase()} smart-money flow and ${ctx.social.qualifies ? 'verified social momentum' : 'no social bonus'}.`
+      ? `ADVISORY BUY ${ctx.symbol} at ${round1(confidence)} confidence: clean honeypot record, positive momentum and liquidity. Social and smart-money inputs are UNKNOWN.`
       : action === 'HOLD'
-        ? `HOLD ${ctx.symbol}: confidence ${round1(confidence)} sits between the HOLD (${cfg.holdThreshold}) and BUY (${cfg.buyThreshold}) lines. Watchlist only.`
-        : `NO_TRADE ${ctx.symbol}: confidence ${round1(confidence)} below the ${cfg.holdThreshold} floor.`;
+        ? `ADVISORY HOLD ${ctx.symbol}: confidence ${round1(confidence)} sits between the HOLD (${cfg.holdThreshold}) and BUY (${cfg.buyThreshold}) lines. Watchlist only.`
+        : `ADVISORY NO_TRADE ${ctx.symbol}: confidence ${round1(confidence)} below the ${cfg.holdThreshold} floor.`;
   return finalize({ action, confidence, rationale, checks, provider: 'heuristic', model: 'axiom-deepseek-heuristic' });
 }
 const SYSTEM_PROMPT =
   'You are the risk approval model for AXIOM QUANTUM AI, a paper-only crypto launch desk. ' +
-  'Review the JSON context and respond with strict JSON only: ' +
+  'You are the sole trade-analysis brain. Review the JSON context and respond with strict JSON only: ' +
   '{"action":"BUY"|"SELL"|"HOLD"|"NO_TRADE","confidence":0-100,"rationale":"one or two sentences","checks":["short rule checks"]}. ' +
-  'Hard rules: if honeypot.passed is false the action must be NO_TRADE. If smartMoney.skip is true and position is null the action must be NO_TRADE. ' +
+  'Hard rules: if honeypot.passed is false the action must be NO_TRADE. ' +
+  'Any input marked available:false (social, smartMoney) is UNKNOWN - do not invent numbers for it and do not assume it is positive. ' +
   'Never approve live trading - the desk is paper-only.';
 
+// Delegates to the single shared validator (services/tradeBrain.js).
 function validateReview(parsed) {
-  const action = String(parsed.action || '').toUpperCase();
-  if (!DEEPSEEK_ACTIONS.includes(action)) throw new Error('DeepSeek returned an invalid action');
-  const confidence = Number(parsed.confidence);
-  if (!Number.isFinite(confidence)) throw new Error('DeepSeek returned an invalid confidence');
-  return {
-    action,
-    confidence,
-    rationale: String(parsed.rationale || '').slice(0, 420),
-    checks: Array.isArray(parsed.checks) ? parsed.checks.slice(0, 8).map((c) => String(c).slice(0, 140)) : [],
-  };
+  const verdict = validateVerdict(parsed);
+  return { action: verdict.action, confidence: verdict.confidence, rationale: verdict.reason, checks: verdict.checks };
 }
 
 async function liveReview({ ctx, cfg }) {
   // Shared transport (services/aiProviders.js): JSON mode, timeout, bounded
   // retries for 429/5xx/network, hard-fail cooldown for 401/402. Any failure
-  // throws and reviewListingTrade() degrades to heuristicReview().
+  // throws and reviewListingTrade() records an explicit DEGRADED verdict.
   const response = await deepseekChatJson({
     system: SYSTEM_PROMPT,
     user: JSON.stringify(ctx),
@@ -244,7 +268,24 @@ async function liveReview({ ctx, cfg }) {
     model: response.model,
     fallback: false,
     latencyMs: response.latencyMs,
+    degraded: false,
+    degradeReason: null,
   });
+}
+
+// Advisory (heuristic) verdict for a degraded brain: EXPLICIT degradeReason,
+// fail-closed (executable: false unless AXIOM_AI_FALLBACK_ON_DEGRADED=true).
+function degradedReview({ ctx, cfg, reason, detail = null }) {
+  const advisory = heuristicReview({ ctx, config: cfg });
+  const suffix = detail ? ` [${detail}]` : '';
+  return {
+    ...advisory,
+    fallback: true,
+    degraded: true,
+    degradeReason: reason,
+    executable: executionAllowed({ action: advisory.action, provider: advisory.provider, degraded: true, degradeReason: reason }),
+    rationale: `${advisory.rationale} [ADVISORY ONLY - DeepSeek degraded (${reason})${suffix}; fail-closed, no execution]`,
+  };
 }
 
 // Main entry: returns an approval decision, persisted for the audit trail.
@@ -253,19 +294,42 @@ export async function reviewListingTrade({ symbol, listing, honeypot, social, sm
   const ctx = buildReviewContext({ symbol, listing, honeypot, social, smartMoney, market, position });
   let review;
   if (!cfg.enabled) {
-    review = { action: 'HOLD', confidence: 50, rationale: 'DeepSeek approval layer disabled in settings - desk holds and takes no new entries.', checks: [], provider: 'disabled', model: 'none', fallback: false, latencyMs: 0 };
-  } else if (apiKey()) {
-    try {
-      review = await liveReview({ ctx, cfg });
-    } catch (error) {
-      const fallback = heuristicReview({ ctx, config: cfg });
-      review = { ...fallback, fallback: true, rationale: `${fallback.rationale} [DeepSeek live call failed: ${String(error.message || error).slice(0, 120)} - heuristic fallback applied]` };
-    }
+    review = {
+      action: 'HOLD',
+      confidence: 0,
+      rationale: 'DeepSeek approval layer disabled in settings - FAIL-CLOSED: no paper entry is opened.',
+      checks: [],
+      provider: 'disabled',
+      model: 'none',
+      fallback: true,
+      latencyMs: 0,
+      degraded: true,
+      degradeReason: 'DISABLED',
+      executable: false,
+    };
+    noteBrainCall('desk', { ok: false, reason: 'DISABLED', advisory: true });
+    logDegraded({ surface: 'desk', symbol, reason: 'DISABLED' });
   } else {
-    review = heuristicReview({ ctx, config: cfg });
+    const degradeReason = degradeReasonNow();
+    if (degradeReason) {
+      // Skip the transport call entirely while the circuit breaker is open.
+      review = degradedReview({ ctx, cfg, reason: degradeReason, detail: 'no live call attempted' });
+      noteBrainCall('desk', { ok: false, reason: degradeReason, advisory: true });
+      logDegraded({ surface: 'desk', symbol, reason: degradeReason, action: review.action });
+    } else {
+      try {
+        review = await liveReview({ ctx, cfg });
+        noteBrainCall('desk', { ok: true });
+      } catch (error) {
+        const code = error?.code || 'DEEPSEEK_ERROR';
+        review = degradedReview({ ctx, cfg, reason: code, detail: String(error.message || error).slice(0, 120) });
+        noteBrainCall('desk', { ok: false, reason: code, advisory: true });
+        logDegraded({ surface: 'desk', symbol, reason: code, action: review.action });
+      }
+    }
   }
   const approval = saveApproval({ symbol, ...review, context: ctx });
-  return { ...review, id: approval.id, ts: approval.ts, symbol };
+  return { ...review, id: approval.id, ts: approval.ts, symbol, surface: 'desk' };
 }
 function safeParse(value, fallback) {
   try {
@@ -276,11 +340,11 @@ function safeParse(value, fallback) {
   }
 }
 
-export function saveApproval({ symbol, action, confidence, provider, model, rationale, checks = [], context = null, latencyMs = 0, fallback = false }) {
+export function saveApproval({ symbol, action, confidence, provider, model, rationale, checks = [], context = null, latencyMs = 0, fallback = false, degraded = false, degradeReason = null }) {
   const ts = Date.now();
   const result = execute(
-    'INSERT INTO deepseek_approvals (ts, symbol, action, confidence, provider, model, rationale, checks, context, latency_ms, fallback, acted, position_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)',
-    [ts, symbol, action, confidence, provider, model, rationale, checks, context, latencyMs, fallback ? 1 : 0]
+    'INSERT INTO deepseek_approvals (ts, symbol, action, confidence, provider, model, rationale, checks, context, latency_ms, fallback, degraded, degrade_reason, acted, position_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)',
+    [ts, symbol, action, confidence, provider, model, rationale, checks, context, latencyMs, fallback ? 1 : 0, degraded ? 1 : 0, degradeReason ?? '']
   );
   return { id: Number(result.lastInsertRowid), ts };
 }
@@ -305,6 +369,9 @@ export function mapApproval(row) {
     context: safeParse(row.context, null),
     latencyMs: row.latency_ms,
     fallback: Boolean(row.fallback),
+    degraded: Boolean(row.degraded),
+    degradeReason: row.degrade_reason || null,
+    executable: Boolean(!row.degraded && row.provider === 'deepseek'),
     acted: Boolean(row.acted),
     positionId: row.position_id,
   };

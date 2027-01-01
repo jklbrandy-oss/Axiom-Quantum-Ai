@@ -1,20 +1,23 @@
 // Smart-money accumulation tracker for new listings.
 //
-// Tracks the "smart-money" wallet cohort (wallets tagged smart-money in the
-// whale roster) and maintains a per-listing exponential net-flow ledger.
-// Activity is simulated in this build - the ledger and signal surface are
-// ready for an on-chain adapter (Solana RPC / Birdeye) later.
-//
-// Signal rules:
-//   - Cohort net buyers (>= 2 wallets accumulating, net >= minNetUsd)  -> +15% confidence
-//   - Cohort net sellers                                              -> SKIP (no entry)
+// HONEST / NO SIMULATION IN DECISIONS: the wallet ledger below is a labelled
+// SIMULATOR used only for the dashboard "Smart Money Tracker" panel (it is
+// flagged simulated:true / usedInDecisions:false everywhere it surfaces).
+// Decision-grade smart-money flow requires a verified on-chain feed (Solana
+// RPC / Birdeye) which is NOT connected, so getSmartMoneySignal() returns an
+// honest UNKNOWN signal with skip:false and bonusPct:0 - it can neither block
+// nor boost a trade, and it never contributes a confidence multiplier.
 import { execute } from '../db/index.js';
 import { hashString, mulberry32 } from '../data/universe.js';
 import { getSmartMoneyWallets } from './whaleTracker.js';
+import { UNKNOWN } from './tradeBrain.js';
+
+export const SMART_MONEY_UNAVAILABLE_NOTE =
+  'Smart-money flow is UNKNOWN: no verified wallet feed is connected - simulated ledger output is display-only and carries no weight in any decision';
 
 export const DEFAULT_SMART_MONEY_CONFIG = {
   enabled: true,
-  confidenceBonusPct: 15, // "+15% rule"
+  confidenceBonusPct: 15, // legacy "+15% rule" - INERT: the signal is UNKNOWN while no verified wallet feed exists
   minNetUsd: 25_000,
   minWalletsAccumulating: 2,
   skipOnNetSelling: true,
@@ -126,7 +129,34 @@ export function smartMoneyTick({ listings = [], prices = {}, now = Date.now(), r
   }
   return inserted;
 }
-export function getSmartMoneySignal(symbol, config = {}) {
+// Decision-grade smart-money signal. There is no verified wallet feed, so the
+// answer is an honest UNKNOWN: it never skips and never adds a bonus.
+export function getSmartMoneySignal(symbol) {
+  return {
+    symbol,
+    available: false,
+    dataSource: UNKNOWN,
+    verdict: UNKNOWN,
+    skip: false,
+    bonusPct: 0,
+    multiplier: 1,
+    netUsd: null,
+    buyUsd: null,
+    sellUsd: null,
+    txCount: null,
+    walletsAccumulating: null,
+    walletsDistributing: null,
+    wallets: [],
+    lastTs: null,
+    simulated: false,
+    usedInDecisions: true,
+    summary: SMART_MONEY_UNAVAILABLE_NOTE,
+  };
+}
+
+// SIMULATED ledger output - display only (dashboard panel). Never a decision
+// input: every consumer must present it as simulated.
+export function getSimulatedSmartMoneySignal(symbol, config = {}) {
   const cfg = { ...DEFAULT_SMART_MONEY_CONFIG, ...config };
   const entry = ledger.get(symbol);
   if (!entry || entry.txCount < 0.05) {
@@ -204,16 +234,38 @@ export function getSmartMoneySignal(symbol, config = {}) {
   };
 }
 
-// Board rows for the Smart Money Tracker panel.
+// Board rows for the Smart Money Tracker panel: SIMULATED display only. The
+// decision-grade verdict is always UNKNOWN (see getSmartMoneySignal); the
+// modelled numbers ride under `simulated*` fields and are never used in a
+// trade decision.
 export function getSmartMoneyBoard({ listings = [], config = {} } = {}) {
   return listings
-    .map((listing) => ({
-      symbol: listing.symbol,
-      name: listing.name,
-      category: listing.category,
-      bias: listing.smartMoneyBias || 'neutral',
-      ...getSmartMoneySignal(listing.symbol, config),
-    }))
+    .map((listing) => {
+      const sim = getSimulatedSmartMoneySignal(listing.symbol, config);
+      return {
+        symbol: listing.symbol,
+        name: listing.name,
+        category: listing.category,
+        bias: listing.smartMoneyBias || 'neutral',
+        available: false,
+        dataSource: 'simulated',
+        simulated: true,
+        usedInDecisions: false,
+        verdict: UNKNOWN,
+        simulatedVerdict: sim.verdict,
+        skip: false,
+        bonusPct: 0,
+        netUsd: sim.netUsd,
+        buyUsd: sim.buyUsd,
+        sellUsd: sim.sellUsd,
+        txCount: sim.txCount,
+        walletsAccumulating: sim.walletsAccumulating,
+        walletsDistributing: sim.walletsDistributing,
+        wallets: sim.wallets,
+        lastTs: sim.lastTs,
+        summary: `SIMULATED DISPLAY ONLY (not used in any decision) - modelled ${String(sim.verdict).toLowerCase()} flow; real smart-money flow is UNKNOWN`,
+      };
+    })
     .sort((a, b) => b.netUsd - a.netUsd);
 }
 
@@ -227,6 +279,9 @@ export function getSmartMoneyCohortSummary() {
     listingsTracked: ledger.size,
     grossTrackedUsd: round(trackedInListings),
     dataSource: 'simulated',
+    simulated: true,
+    usedInDecisions: false,
+    note: SMART_MONEY_UNAVAILABLE_NOTE,
   };
 }
 

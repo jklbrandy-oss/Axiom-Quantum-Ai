@@ -1,6 +1,8 @@
 // Strategy engine: runs all enabled strategies for a token and aggregates
 // their weighted votes into a final BUY / SELL / HOLD / NO_TRADE decision.
-import { STRATEGY_MAP } from './strategies.js';
+// Strategies whose input feed is UNKNOWN (UNAVAILABLE_STRATEGY_IDS, currently
+// whale_flow) are skipped completely: they add no weight and cast no vote.
+import { STRATEGY_MAP, isStrategyUnavailable } from './strategies.js';
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const round = (v, d = 4) => Number(v.toFixed(d));
@@ -19,6 +21,7 @@ export function evaluateSignal({ configs, snapshot, flow = null, regime = null, 
 
   for (const config of configs) {
     if (!config.enabled) continue;
+    if (isStrategyUnavailable(config.id)) continue; // UNKNOWN input feed: no vote, no weight
     const def = STRATEGY_MAP.get(config.id);
     if (!def) continue;
     const weight = Number(config.weight) > 0 ? Number(config.weight) : 1;

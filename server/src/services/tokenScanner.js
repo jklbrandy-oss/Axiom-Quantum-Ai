@@ -20,9 +20,16 @@ export function volatilityScore(atrPct) {
   return clamp(100 - Math.max(0, (atrPct - 0.02) / 0.08) * 100);
 }
 
-export function whaleScore(flow) {
-  const net = flow?.netUsd ?? 0;
-  return clamp(50 + (net / 1_000_000) * 25);
+// Quant score weights after removing the simulated whale-flow term. The three
+// remaining factors are renormalised to sum to 1 (0.25/0.75, 0.30/0.75,
+// 0.20/0.75) so the score keeps its 0-100 scale without a fake neutral whale
+// component. The whale score is no longer produced (UNKNOWN flow).
+export const QUANT_WEIGHTS = { liquidity: 0.3333, momentum: 0.4, volatility: 0.2667 };
+
+// Kept for API compatibility: there is no verified whale-flow feed, so there is
+// no whale score (null - never a fabricated neutral 50).
+export function whaleScore() {
+  return null;
 }
 
 export function riskLevelFor(atrPct, liquidity) {
@@ -35,13 +42,16 @@ export function riskLevelFor(atrPct, liquidity) {
   return level;
 }
 
-export function buildScan({ ticker, snapshot, flow, config = getScannerConfig() }) {
+export function buildScan({ ticker, snapshot, config = getScannerConfig() }) {
   const atrPct = snapshot?.atrPct ?? null;
   const liqScore = liquidityScore(ticker.liquidity);
   const momScore = momentumScore(ticker.change1h, ticker.change24h);
   const volScore = volatilityScore(atrPct);
-  const whScore = whaleScore(flow);
-  const quantScore = clamp(liqScore * 0.25 + momScore * 0.3 + volScore * 0.2 + whScore * 0.25);
+  // No whale-flow term: the tracked-wallet ledger is simulated, so flow is
+  // reported as UNKNOWN and excluded from the quant score (weights renormalised).
+  const quantScore = clamp(
+    liqScore * QUANT_WEIGHTS.liquidity + momScore * QUANT_WEIGHTS.momentum + volScore * QUANT_WEIGHTS.volatility
+  );
   const riskLevel = riskLevelFor(atrPct, ticker.liquidity);
   const riskOk = RISK_ORDER.indexOf(riskLevel) <= RISK_ORDER.indexOf(config.maxRiskLevel);
   const passes =
@@ -68,7 +78,7 @@ export function buildScan({ ticker, snapshot, flow, config = getScannerConfig() 
     liquidityScore: liqScore,
     momentumScore: momScore,
     volatilityScore: volScore,
-    whaleScore: whScore,
+    whaleScore: null,
     quantScore,
     riskLevel,
     status,
@@ -84,8 +94,13 @@ export function buildScan({ ticker, snapshot, flow, config = getScannerConfig() 
       roc12: snapshot?.roc12 ?? null,
       roc48: snapshot?.roc48 ?? null,
       bbPercentB: snapshot?.bbPercentB ?? null,
-      netFlowUsd: flow?.netUsd ?? 0,
-      flowBias: flow?.bias ?? 'NEUTRAL',
+      // Whale flow is UNKNOWN: the tracked-wallet ledger is simulated, so no
+      // flow number enters the scanner (or any downstream decision).
+      flowAvailable: false,
+      flowSource: 'UNKNOWN',
+      netFlowUsd: null,
+      flowBias: 'UNKNOWN',
+      quantWeights: QUANT_WEIGHTS,
       sma50: snapshot?.sma50 ?? null,
       sma200: snapshot?.sma200 ?? null,
       ema12: snapshot?.ema12 ?? null,

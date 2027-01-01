@@ -14,20 +14,10 @@ import { config } from '../config/index.js';
 const round = (v, d = 4) => (Number.isFinite(v) ? Number(v.toFixed(d)) : 0);
 const WARMUP_BARS = 60;
 
-// Whale flow has no historical record, so the backtest proxies it from
-// momentum-weighted quote volume. Live trading uses the real tracker model.
-function proxyFlow(snapshot, bar) {
-  const roc = snapshot.roc12 ?? 0;
-  const strength = Math.max(-1, Math.min(1, roc / 3));
-  const net = bar.close * bar.volume * 0.15 * strength;
-  return {
-    netUsd: net,
-    buyUsd: net > 0 ? net : 0,
-    sellUsd: net < 0 ? -net : 0,
-    bias: net >= 250_000 ? 'ACCUMULATION' : net <= -250_000 ? 'DISTRIBUTION' : 'NEUTRAL',
-    proxied: true,
-  };
-}
+// NOTE: there is NO whale-flow proxy any more. The tracked-wallet ledger is
+// simulated and no verified on-chain flow feed (or history) exists, so whale
+// flow is UNKNOWN and excluded from the backtest exactly as it is from live
+// decisions (the whale_flow strategy is skipped by the strategy engine).
 
 export function runBacktest(options = {}) {
   const symbol = String(options.symbol || 'SOL').toUpperCase();
@@ -51,7 +41,8 @@ export function runBacktest(options = {}) {
   const strategyConfigs = Array.isArray(options.strategies) && options.strategies.length
     ? getStrategyConfigs().map((c) => ({ ...c, enabled: options.strategies.includes(c.id) }))
     : getStrategyConfigs();
-  const includeWhale = options.includeWhaleProxy !== false;
+  // (No whale-flow proxy: options.includeWhaleProxy is accepted for backwards
+  // compatibility but is inert - flow is always null/UNKNOWN.)
   const endTs = Math.floor(Date.now() / config.engine.barIntervalMs) * config.engine.barIntervalMs;
   const bars = generateSeries(token, barCount, endTs, config.engine.barIntervalMs, 0);
   const feeRate = config.paper.feeBps / 10000;
@@ -109,7 +100,7 @@ export function runBacktest(options = {}) {
         closeAt(position.takeProfit, i, 'take_profit');
       } else {
         const snapshot = computeSnapshot(bars.slice(0, i + 1));
-        const flow = includeWhale ? proxyFlow(snapshot, bar) : null;
+        const flow = null; // whale flow is UNKNOWN (no verified feed, no proxy)
         const signal = evaluateSignal({ configs: strategyConfigs, snapshot, flow, regime: null, thresholds, hasPosition: true });
         if (signal.decision === 'SELL' && signal.confidence >= thresholds.minConfidence) {
           closeAt(bar.close, i, 'signal_exit');
@@ -117,7 +108,7 @@ export function runBacktest(options = {}) {
       }
     } else if (i >= cooldownUntil) {
       const snapshot = computeSnapshot(bars.slice(0, i + 1));
-      const flow = includeWhale ? proxyFlow(snapshot, bar) : null;
+      const flow = null; // whale flow is UNKNOWN (no verified feed, no proxy)
       const signal = evaluateSignal({ configs: strategyConfigs, snapshot, flow, regime: null, thresholds, hasPosition: false });
       if (signal.decision === 'BUY' && signal.confidence >= thresholds.autoTradeMinConfidence) {
         const price = bar.close * (1 + slipRate);
@@ -199,13 +190,14 @@ export function runBacktest(options = {}) {
     thresholds,
     risk: riskConfig,
     strategies: strategyConfigs.filter((c) => c.enabled).map((c) => c.id),
-    includeWhaleProxy: includeWhale,
+    includeWhaleProxy: false,
+    whaleFlowAvailable: false,
     fees: { feeBps: config.paper.feeBps, slippageBps: config.paper.slippageBps },
     assumptions: [
       'Simulated deterministic 5m bars from the built-in market provider.',
       'Long-only, one position at a time, market entries at bar close plus slippage.',
       'Stop-loss is checked before take-profit within a bar (conservative).',
-      'Whale flow is proxied from momentum-weighted quote volume.',
+      'Whale flow is UNKNOWN (no verified on-chain feed) and excluded - no proxy is modelled.',
       'Fees and slippage mirror the paper engine.',
     ],
   };

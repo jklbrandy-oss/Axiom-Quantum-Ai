@@ -50,6 +50,7 @@ export default function OverviewPage() {
   const positions = data?.positions ?? [];
   const insights = data?.insights ?? [];
   const intelligence = data?.intelligence ?? {};
+  const tradeAnalysis = data?.ai?.tradeAnalysis ?? intelligence.tradeAnalysis ?? {};
   const tickers = data?.tickers ?? [];
   const signals = data?.signals?.latest ?? [];
   const curve = data?.equityCurve ?? [];
@@ -171,12 +172,14 @@ export default function OverviewPage() {
         <Panel
           title="AI Intelligence"
           actions={
-            <Badge tone={intelligence.provider === 'deepseek' ? 'purple' : intelligence.fallback ? 'amber' : 'muted'}>
-              {intelligence.provider === 'deepseek'
-                ? `DeepSeek · ${intelligence.model ?? 'deepseek-chat'}`
-                : intelligence.fallback
-                  ? `Heuristic fallback · ${intelligence.fallbackReason ?? 'DeepSeek unavailable'}`
-                  : 'Heuristic Analyst'}
+            <Badge
+              tone={tradeAnalysis.degraded ? 'amber' : tradeAnalysis.provider === 'deepseek' || intelligence.provider === 'deepseek' ? 'purple' : 'muted'}
+            >
+              {tradeAnalysis.degraded
+                ? `DeepSeek degraded (${tradeAnalysis.degradeReason ?? 'UNKNOWN'}) · fail-closed`
+                : tradeAnalysis.provider === 'deepseek' || intelligence.provider === 'deepseek'
+                  ? `DeepSeek brain · ${tradeAnalysis.model ?? intelligence.model ?? 'deepseek-chat'}`
+                  : 'DeepSeek not configured'}
             </Badge>
           }
         >

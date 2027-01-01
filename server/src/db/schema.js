@@ -288,4 +288,20 @@ export const migrations = [
       ALTER TABLE signals ADD COLUMN ai_fallback INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    // DeepSeek is the single AI trade-analysis brain: every verdict (desk
+    // approval + scanner verdict) records whether it was produced while the
+    // brain was DEGRADED and why (MISSING_KEY, DEEPSEEK_UNAUTHORIZED,
+    // DEEPSEEK_PAYMENT_REQUIRED, DEEPSEEK_RATE_LIMITED, DEEPSEEK_TIMEOUT,
+    // DEEPSEEK_NETWORK, DEEPSEEK_PARSE, DEEPSEEK_HTTP). Degraded verdicts are
+    // advisory-only (fail-closed) and can never open or close a position.
+    version: 4,
+    name: 'trade_brain_degraded_audit',
+    sql: `
+      ALTER TABLE deepseek_approvals ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE deepseek_approvals ADD COLUMN degrade_reason TEXT NOT NULL DEFAULT '';
+      ALTER TABLE ai_decisions ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE ai_decisions ADD COLUMN degrade_reason TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];

@@ -1,15 +1,17 @@
 // Social signal monitor for new listings.
 //
-// The simulator derives mention velocity + sentiment from each listing's
-// social profile (X, Telegram, website) in 5-minute buckets so the numbers
-// move in real time. The desk's "+10% rule": when a listing shows a verified,
-// actively engaged social presence with a healthy mention rate it earns a 10%
-// confidence boost before the AI approval step.
-import { hashString, mulberry32 } from '../data/universe.js';
+// HONEST / NO SIMULATION: no verified social feed (X / Telegram / analytics
+// API) is connected in this build. Mention velocity, mention count and
+// sentiment used to be generated with a seeded PRNG and fed into the desk
+// confidence score - they are now reported as UNKNOWN and carry NO weight in
+// any decision. Only the static catalogue facts (handles, follower counts,
+// verification flag, last-post age) are exposed for the dashboard, and the
+// social bonus is always 0%.
+import { UNKNOWN } from './tradeBrain.js';
 
 export const DEFAULT_SOCIAL_CONFIG = {
   enabled: true,
-  confidenceBonusPct: 10, // "+10% rule"
+  confidenceBonusPct: 10, // legacy "+10% rule" - inactive while the feed is UNKNOWN
   minFollowers: 5_000,
   minEngagementRate: 2.0,
   minMentions1h: 60,
@@ -19,57 +21,18 @@ export const DEFAULT_SOCIAL_CONFIG = {
 
 const BUCKET_MS = 5 * 60 * 1000;
 const round1 = (v) => Math.round(v * 10) / 10;
-const clamp = (v, min = 0, max = 100) => Math.max(min, Math.min(max, v));
 
 const seenAlerts = new Set();
 
-function bucketMentions(basePerHour, symbol, bucket) {
-  const rand = mulberry32(hashString(`social:${symbol}:${bucket}`));
-  const perBucket = basePerHour / (60 / 5);
-  return Math.round(perBucket * (0.55 + rand() * 1.1));
-}
-
-function baseMentionsPerHour(profile) {
-  if (!profile) return 0;
-  const followers = profile.x?.followers ?? profile.telegram?.members ?? 0;
-  const engagement = profile.x?.engagementRate ?? 1;
-  return Math.max(0, (followers / 1000) * engagement * 2.2);
-}
-
-function mentionsLastHour(basePerHour, symbol, now) {
-  const bucket = Math.floor(now / BUCKET_MS);
-  let total = 0;
-  for (let i = 0; i < 12; i += 1) total += bucketMentions(basePerHour, symbol, bucket - i);
-  return total;
-}
+export const SOCIAL_UNAVAILABLE_NOTE =
+  'Social momentum is UNKNOWN: no verified social feed is connected - mention velocity, mentions/h and sentiment are not simulated and carry no weight in any decision';
 
 export function evaluateSocial({ listing, config = {}, now = Date.now() }) {
   const cfg = { ...DEFAULT_SOCIAL_CONFIG, ...config };
   const profile = listing?.socials ?? null;
-  if (!profile) {
-    return {
-      enabled: cfg.enabled,
-      present: false,
-      score: 0,
-      qualifies: false,
-      bonusPct: 0,
-      multiplier: 1,
-      followers: 0,
-      engagementRate: 0,
-      mentions1h: 0,
-      baselineMentions: 0,
-      velocityPct: 0,
-      sentiment: 50,
-      lastPostMinutes: null,
-      verified: false,
-      handles: [],
-      alerts: [],
-      summary: 'No social presence found - no social bonus applied',
-    };
-  }
-  const x = profile.x ?? null;
-  const telegram = profile.telegram ?? null;
-  const website = profile.website ?? null;
+  const x = profile?.x ?? null;
+  const telegram = profile?.telegram ?? null;
+  const website = profile?.website ?? null;
   const followers = x?.followers ?? 0;
   const members = telegram?.members ?? 0;
   const engagementRate = Number(x?.engagementRate ?? 0);
@@ -82,57 +45,36 @@ export function evaluateSocial({ listing, config = {}, now = Date.now() }) {
   const verified = Boolean(x?.verified || telegram?.verified || website?.verified);
   const handles = [x?.handle, telegram?.handle, website?.url].filter(Boolean);
 
-  const baseline = baseMentionsPerHour(profile);
-  const mentions1h = mentionsLastHour(baseline, listing.symbol, now);
-  const velocityPct = baseline > 0 ? (mentions1h / baseline - 1) * 100 : 0;
-
-  const engagementScore = clamp((engagementRate / 6) * 100);
-  const audienceScore = clamp(((Math.log10(Math.max(10, followers + members)) - 3) / 2.6) * 100);
-  const recencyScore = lastPost === null ? 0 : clamp(100 - (lastPost / 720) * 100);
-  const verifyScore = verified ? 100 : 35;
-  const velocityScore = clamp(50 + velocityPct * 0.8);
-  const score = clamp(audienceScore * 0.25 + engagementScore * 0.3 + recencyScore * 0.15 + verifyScore * 0.15 + velocityScore * 0.15);
-
-  const sentiment = clamp(50 + engagementRate * 7 + (verified ? 10 : 0) + velocityPct * 0.12 + (lastPost !== null && lastPost <= 60 ? 6 : 0));
-
-  const qualifies = Boolean(
-    cfg.enabled &&
-      verified &&
-      followers + members >= cfg.minFollowers &&
-      engagementRate >= cfg.minEngagementRate &&
-      lastPost !== null &&
-      lastPost <= cfg.maxPostAgeMinutes &&
-      mentions1h >= cfg.minMentions1h
-  );
-  const bonusPct = qualifies ? cfg.confidenceBonusPct : 0;
+  // Everything that would need a live social feed is UNKNOWN - never simulated.
   const alerts = [];
-  if (velocityPct >= cfg.spikeThresholdPct) alerts.push({ kind: 'mention_spike', message: `Mention velocity +${velocityPct.toFixed(0)}% vs baseline` });
-  if (verified) alerts.push({ kind: 'verified', message: 'Verified social presence' });
-  if (lastPost !== null && lastPost <= 30) alerts.push({ kind: 'fresh_post', message: 'Team posted within the last 30 minutes' });
-  if (!qualifies && engagementRate < 1.5) alerts.push({ kind: 'low_engagement', message: 'Low engagement rate - weak organic interest' });
+  if (profile && verified) alerts.push({ kind: 'verified', message: 'Verified social profile on file (no live feed connected)' });
+  if (profile && lastPost !== null && lastPost <= 30) alerts.push({ kind: 'fresh_post', message: 'Last recorded post is within 30 minutes' });
+  if (profile && engagementRate < 1.5) alerts.push({ kind: 'low_engagement', message: 'Recorded engagement rate is low' });
 
-  const summary = qualifies
-    ? `Verified socials (${followers.toLocaleString('en-US')} followers, ${round1(engagementRate)}% engagement, ${mentions1h} mentions/h) - +${bonusPct}% confidence`
-    : `No social bonus: ${verified ? '' : 'unverified '}${followers + members < cfg.minFollowers ? 'audience below threshold ' : ''}${engagementRate < cfg.minEngagementRate ? 'engagement below threshold ' : ''}${mentions1h < cfg.minMentions1h ? 'mention rate below threshold ' : ''}`.trim();
+  const summary = profile ? SOCIAL_UNAVAILABLE_NOTE : `No social profile on file - ${SOCIAL_UNAVAILABLE_NOTE}`;
 
   return {
     enabled: cfg.enabled,
-    present: true,
-    score: round1(score),
-    qualifies,
-    bonusPct,
-    multiplier: 1 + bonusPct / 100,
+    available: false,
+    dataSource: UNKNOWN,
+    present: Boolean(profile),
+    score: null,
+    qualifies: false, // never qualifies without a verified feed
+    bonusPct: 0,
+    multiplier: 1,
     followers,
     members,
     engagementRate: round1(engagementRate),
-    mentions1h,
-    baselineMentions: Math.round(baseline),
-    velocityPct: round1(velocityPct),
-    sentiment: round1(sentiment),
+    mentions1h: null,
+    baselineMentions: null,
+    velocityPct: null,
+    sentiment: null,
     lastPostMinutes: lastPost,
     verified,
     handles,
     alerts,
+    simulated: false,
+    usedInDecisions: false,
     summary,
   };
 }
@@ -146,6 +88,10 @@ export function getSocialBoard({ listings = [], config = {}, now = Date.now() } 
         symbol: listing.symbol,
         name: listing.name,
         category: listing.category,
+        available: social.available,
+        dataSource: social.dataSource,
+        simulated: social.simulated,
+        usedInDecisions: social.usedInDecisions,
         handles: social.handles,
         verified: social.verified,
         followers: social.followers,

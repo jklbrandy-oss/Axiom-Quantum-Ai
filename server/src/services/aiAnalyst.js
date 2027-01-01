@@ -1,4 +1,8 @@
-// DeepSeek analyst layer for scanner / strategy decisions (PAPER-ONLY).
+// DeepSeek trade-analysis brain for scanner / strategy decisions (PAPER-ONLY).
+//
+// DeepSeek is the SOLE AI trade-analysis brain. The stored `ai.provider`
+// setting is IGNORED here: this gate always asks DeepSeek and never falls back
+// to a heuristic verdict for execution.
 //
 // How it composes with the deterministic engine (strategyEngine.evaluateSignal):
 //   - The weighted strategy votes still produce the signal and the thresholds
@@ -8,12 +12,14 @@
 //       * veto the engine BUY (HOLD / NO_TRADE / SELL): no paper entry
 //     It can never create an entry the engine did not propose, never lower a
 //     threshold and never block an exit (stops/trailing/TP/SELL always run).
+//   - FAIL-CLOSED: while DeepSeek is degraded (missing key, 401/402/429,
+//     timeout, invalid JSON) the gate returns status 'degraded' with
+//     executable:false, so the BUY branch skips the entry ("DeepSeek-unverified")
+//     instead of letting the deterministic engine decide alone.
 //   - The verdict is fetched asynchronously between ticks (warmAnalystCache),
 //     never inside runTick: the first tick of a new BUY candidate records
 //     "verdict pending - entry deferred to next tick", the next tick (4s later)
-//     applies the cached verdict. Every failure (missing key, 401, 402, 429,
-//     timeout, invalid JSON) simply skips the gate so the deterministic engine
-//     decides exactly as before.
+//     applies the cached verdict.
 //
 // Cost control: one verdict per symbol per ttlMinutes (default 5), a hard
 // minRereviewMs floor (60s) between attempts per symbol, at most
@@ -23,41 +29,28 @@ import { execute, query } from '../db/index.js';
 import { config } from '../config/index.js';
 import { createLogger } from '../core/logger.js';
 import { getAiSettings, getEngineConfig } from './settings.js';
+import { deepSeekKeyConfigured, deepseekChatJson, deepseekModel, parseStructuredJson, transportStatus } from './aiProviders.js';
 import {
-  aiProviderStatus,
-  deepseekChatJson,
-  deepseekModel,
-  heuristicModel,
-  normalizeAiProvider,
-  parseStructuredJson,
-  transportStatus,
-} from './aiProviders.js';
+  brainStatus,
+  degradeReasonNow,
+  executionAllowed,
+  fallbackOnDegraded,
+  logDegraded,
+  noteBrainCall,
+  unknownFlow,
+  validateVerdict,
+} from './tradeBrain.js';
 
 const log = createLogger('ai:analyst');
 
 export const ANALYST_DECISIONS = ['BUY', 'SELL', 'HOLD', 'NO_TRADE'];
-const DIRECTIONS = { LONG: 1, SHORT: -1, FLAT: 0 };
 const DIRECTIONS_BY_VALUE = { 1: 'LONG', [-1]: 'SHORT', 0: 'FLAT' };
-// Paper-only guard: a payload that tries to talk the platform into live
-// trading / orders / leverage is rejected outright.
-const FORBIDDEN_KEYS = new Set([
-  'live',
-  'livetrading',
-  'executelive',
-  'allowlivetrading',
-  'leverage',
-  'margin',
-  'order',
-  'orders',
-  'swap',
-  'withdraw',
-  'privatekey',
-  'apikey',
-  'apikeyid',
-]);
+// Paper-only guard lives in services/tradeBrain.js (FORBIDDEN_KEYS) and is
+// enforced by the shared validateVerdict() used below.
 
 const SYSTEM_PROMPT = [
   'You are the DeepSeek analyst embedded in AXIOM QUANTUM AI, a PAPER-ONLY, long-only spot crypto trading simulator on Solana.',
+  'You are the SOLE trade-analysis brain for this platform.',
   'You receive one JSON context describing a scanner candidate plus the deterministic engine signal (weighted strategy votes) that AXIOM already computed.',
   '',
   'Your verdict is CONFIRM-OR-VETO on the engine signal:',
@@ -73,7 +66,8 @@ const SYSTEM_PROMPT = [
   '1. direction LONG requires decision BUY; direction SHORT requires decision SELL.',
   '2. confidence is your own probability (0-100) that a paper long entered now is profitable on a multi-hour horizon. Be conservative: below 50 means you are not convinced.',
   '3. Base the verdict ONLY on the numbers in the context. If the context is thin, noisy or contradictory, prefer HOLD or NO_TRADE.',
-  '4. Keep "reason" under 300 characters and "keyRisks" to at most 4 short items.',
+  '4. Any input marked available:false (whaleFlow, whaleScore) is UNKNOWN - do not invent numbers for it and do not assume it is positive.',
+  '5. Keep "reason" under 300 characters and "keyRisks" to at most 4 short items.',
 ].join('\n');
 
 const state = {
@@ -136,36 +130,16 @@ function budgetAvailable(now = Date.now()) {
   return pruneCallTimes(now) < config.ai.analyst.maxCallsPerMinute;
 }
 
-/** Strict schema validation for the analyst verdict. Throws on any violation. */
+/** Strict schema validation for the analyst verdict (single shared validator). */
 export function validateAnalystVerdict(raw) {
-  for (const key of Object.keys(raw)) {
-    if (FORBIDDEN_KEYS.has(key.toLowerCase())) {
-      throw new Error(`forbidden field "${key}" (Axiom is paper-only, long-only)`);
-    }
-  }
-  const decision = String(raw.decision ?? '').trim().toUpperCase();
-  if (!ANALYST_DECISIONS.includes(decision)) throw new Error(`invalid decision "${raw.decision}"`);
-  const directionLabelIn = String(raw.direction ?? '').trim().toUpperCase();
-  if (!(directionLabelIn in DIRECTIONS)) throw new Error(`invalid direction "${raw.direction}"`);
-  if (decision === 'BUY' && directionLabelIn !== 'LONG') throw new Error('decision BUY requires direction LONG');
-  if (decision === 'SELL' && directionLabelIn !== 'SHORT') throw new Error('decision SELL requires direction SHORT');
-  const confidence = Number(raw.confidence);
-  if (!Number.isFinite(confidence)) throw new Error(`invalid confidence "${raw.confidence}"`);
-  const reason = String(raw.reason ?? '').trim();
-  if (!reason) throw new Error('empty reason');
-  const keyRisks = Array.isArray(raw.keyRisks)
-    ? raw.keyRisks
-        .map((item) => String(item ?? '').trim().slice(0, 140))
-        .filter(Boolean)
-        .slice(0, 4)
-    : [];
+  const verdict = validateVerdict(raw, { requireDirection: true });
   return {
-    decision,
-    direction: DIRECTIONS[directionLabelIn],
-    directionLabel: directionLabelIn,
-    confidence: round(clamp(confidence, 0, 100), 1),
-    reason: reason.slice(0, 420),
-    keyRisks,
+    decision: verdict.action,
+    direction: verdict.direction,
+    directionLabel: verdict.directionLabel,
+    confidence: verdict.confidence,
+    reason: verdict.reason,
+    keyRisks: verdict.keyRisks,
   };
 }
 
@@ -173,10 +147,9 @@ export function validateAnalystVerdict(raw) {
  * Compact, secret-free context for the analyst prompt. Only numbers that the
  * scanner / snapshot / flow / strategy engine already computed are included.
  */
-export function buildAnalystContext({ symbol, signal, snapshot, scan, flow, regime, thresholds, position = null, hasPosition = false } = {}) {
+export function buildAnalystContext({ symbol, signal, snapshot, scan, regime, thresholds, position = null, hasPosition = false } = {}) {
   const s = snapshot || {};
   const q = scan || {};
-  const f = flow || {};
   const th = thresholds || engineThresholds();
   const price = Number(s.price ?? q.price);
   const entry = Number(position?.entry_price ?? position?.entryPrice);
@@ -201,7 +174,7 @@ export function buildAnalystContext({ symbol, signal, snapshot, scan, flow, regi
       liquidityScore: round(q.liquidityScore, 1),
       momentumScore: round(q.momentumScore, 1),
       volatilityScore: round(q.volatilityScore, 1),
-      whaleScore: round(q.whaleScore, 1),
+      whaleScore: null, // UNKNOWN - the tracked-wallet ledger is simulated
     },
     technicals: {
       rsi14: round(s.rsi14, 1),
@@ -214,11 +187,9 @@ export function buildAnalystContext({ symbol, signal, snapshot, scan, flow, regi
       macdHistogram: round(s.macdHistogram, 4),
       stochK: round(s.stochK, 1),
     },
-    whaleFlow: {
-      bias: f.bias ?? 'NEUTRAL',
-      netUsd: round(f.netUsd ?? 0, 0),
-      txCount: f.txCount ?? 0,
-    },
+    // Whale flow is UNKNOWN: the tracked-wallet ledger is simulated, so no flow
+    // number is sent to the brain (never a fabricated NEUTRAL/0).
+    whaleFlow: unknownFlow(symbol),
     regime: regime
       ? { code: regime.code, label: regime.label, confidence: round(regime.confidence, 2) }
       : { code: 'NA', label: 'unknown', confidence: null },
@@ -267,12 +238,15 @@ export function saveAiDecision({
   error = '',
   latencyMs = 0,
   signalId = null,
+  degraded = false,
+  degradeReason = null,
 } = {}) {
   const result = execute(
     `INSERT INTO ai_decisions
        (ts, signal_id, symbol, provider, model, engine_decision, engine_confidence, engine_score,
-        direction, decision, confidence, reason, key_risks, valid, fallback, applied, error, latency_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        direction, decision, confidence, reason, key_risks, valid, fallback, applied, error, latency_ms,
+        degraded, degrade_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       Date.now(),
       signalId,
@@ -292,6 +266,8 @@ export function saveAiDecision({
       applied ? 1 : 0,
       error,
       Math.max(0, Math.round(Number(latencyMs) || 0)),
+      degraded ? 1 : 0,
+      degradeReason ?? '',
     ]
   );
   return Number(result.lastInsertRowid);
@@ -337,6 +313,8 @@ export function mapAiDecision(row) {
     keyRisks: parseRisks(row.key_risks),
     valid: Boolean(row.valid),
     fallback: Boolean(row.fallback),
+    degraded: Boolean(row.degraded),
+    degradeReason: row.degrade_reason || null,
     applied: Boolean(row.applied),
     error: row.error,
     latencyMs: row.latency_ms,
@@ -417,6 +395,7 @@ async function runReview(candidate) {
     state.lastError = null;
     state.lastErrorCode = null;
     state.counters.verdicts += 1;
+    noteBrainCall('scanner', { ok: true });
     log.debug(`analyst: ${symbol} ${value.decision} @ ${value.confidence}% (${res.latencyMs}ms)`);
     return verdict;
   } catch (error) {
@@ -424,6 +403,8 @@ async function runReview(candidate) {
     state.counters.errors += 1;
     state.lastError = String(error?.message || error).slice(0, 240);
     state.lastErrorCode = code;
+    noteBrainCall('scanner', { ok: false, reason: code, advisory: true });
+    logDegraded({ surface: 'scanner', symbol, reason: code });
     saveAiDecision({
       symbol,
       provider: 'deepseek',
@@ -431,47 +412,65 @@ async function runReview(candidate) {
       engine,
       valid: false,
       fallback: true,
+      degraded: true,
+      degradeReason: code,
       error: `${code}: ${state.lastError}`.slice(0, 300),
       latencyMs: Date.now() - now,
     });
-    log.warn(`analyst: ${symbol} verdict failed (${code}) - deterministic engine path continues`);
-    return null; // never cached: the gate is simply skipped
+    log.warn(`analyst: ${symbol} verdict failed (${code}) - FAIL-CLOSED, no entry while degraded`);
+    return null; // never cached: the gate reports 'degraded' and the entry is skipped
   }
 }
 
 /**
  * Confirm-or-veto gate for an engine signal. Returns the effective confidence
  * the engine should use, plus the metadata recorded on the signal row.
- *   status: 'heuristic'  -> local analyst selected (no external call)
- *           'fallback'   -> DeepSeek selected but unavailable (key/401/402/429)
- *           'pending'    -> no fresh verdict yet (entry deferred one tick)
- *           'confirm'    -> verdict agrees; confidence = min(engine, analyst)
- *           'veto'       -> verdict disagrees; effective confidence 0
+ * DeepSeek is always the brain here - the stored `ai.provider` setting is
+ * ignored for trade analysis.
+ *   status: 'degraded'   -> DeepSeek unavailable (missing key / 401 / 402 / 429
+ *                           / timeout / invalid JSON): FAIL-CLOSED, executable
+ *                           is false so the caller skips the entry
+ *   status: 'pending'    -> no fresh verdict yet (entry deferred one tick)
+ *   status: 'confirm'    -> verdict agrees; confidence = min(engine, analyst)
+ *   status: 'veto'       -> verdict disagrees; effective confidence 0
  */
 export function analystGate({ symbol, signal, regime, hasPosition = false, now = Date.now() } = {}) {
-  const settings = safeAiSettings();
   const engineConfidence = Number(signal?.confidence) || 0;
-  const heuristicAi = {
-    provider: 'heuristic',
-    model: heuristicModel(),
+  const degradedAi = (reason) => ({
+    provider: 'degraded',
+    model: deepseekModel(),
     direction: directionLabel(signal?.direction),
-    confidence: engineConfidence,
-    reason: '',
-    fallback: false,
-  };
+    confidence: null,
+    reason,
+    fallback: true,
+    degraded: true,
+    degradeReason: reason,
+  });
 
-  if (config.ai.analyst.enabled === false || settings.provider !== 'deepseek') {
-    return { status: 'heuristic', effectiveConfidence: engineConfidence, verdict: null, note: null, ai: heuristicAi };
-  }
-
-  const providerStatus = aiProviderStatus({ requested: 'deepseek' });
-  if (providerStatus.fallback) {
+  // Degraded = key missing, circuit breaker open, or the analyst layer disabled.
+  const degradeReason = config.ai.analyst.enabled === false ? 'ANALYST_DISABLED' : degradeReasonNow();
+  if (degradeReason) {
+    // FAIL-CLOSED by default. Only the explicit, logged escape hatch
+    // (AXIOM_AI_FALLBACK_ON_DEGRADED=true) lets the deterministic engine trade
+    // without a DeepSeek verdict. executionAllowed() logs that path.
+    const executable = executionAllowed({
+      action: signal?.decision === 'BUY' ? 'BUY' : 'NO_TRADE',
+      provider: 'degraded',
+      degraded: true,
+      degradeReason,
+      symbol,
+      surface: 'scanner',
+    });
     return {
-      status: 'fallback',
+      status: 'degraded',
+      successful: false,
+      executable,
       effectiveConfidence: engineConfidence,
       verdict: null,
-      note: `DeepSeek unavailable (${providerStatus.fallbackReason}) - local heuristic path decides`,
-      ai: { ...heuristicAi, fallback: true, reason: providerStatus.fallbackReason || '' },
+      note: executable
+        ? `DeepSeek degraded (${degradeReason}) - escape hatch AXIOM_AI_FALLBACK_ON_DEGRADED=true, deterministic engine decides`
+        : `DeepSeek-unverified (${degradeReason}) - entry skipped (fail-closed, heuristic path never executes)`,
+      ai: degradedAi(degradeReason),
     };
   }
 
@@ -481,6 +480,8 @@ export function analystGate({ symbol, signal, regime, hasPosition = false, now =
     if (signal?.decision === 'BUY') state.counters.pending += 1;
     return {
       status: 'pending',
+      successful: false,
+      executable: false,
       effectiveConfidence: engineConfidence,
       verdict: null,
       note: `DeepSeek analyst verdict pending for ${symbol} - entry deferred to next tick`,
@@ -504,6 +505,8 @@ export function analystGate({ symbol, signal, regime, hasPosition = false, now =
     }
     return {
       status: 'veto',
+      successful: true,
+      executable: false,
       effectiveConfidence: 0,
       verdict: entry,
       note: `DeepSeek analyst veto (${entry.decision} @ ${entry.confidence}%): ${entry.reason}`.slice(0, 320),
@@ -518,6 +521,8 @@ export function analystGate({ symbol, signal, regime, hasPosition = false, now =
   const effectiveConfidence = Math.min(engineConfidence, entry.confidence);
   return {
     status: 'confirm',
+    successful: true,
+    executable: true,
     effectiveConfidence,
     verdict: entry,
     note: `DeepSeek confirmed ${signal?.decision} (analyst ${entry.confidence}% vs engine ${engineConfidence}%)`,
@@ -532,13 +537,13 @@ export function analystGate({ symbol, signal, regime, hasPosition = false, now =
  * computed for a different structural signature.
  */
 export async function warmAnalystCache(candidates = [], { regime = null } = {}) {
-  const settings = safeAiSettings();
-  if (config.ai.analyst.enabled === false || settings.provider !== 'deepseek') {
-    return { provider: 'heuristic', eligible: 0, called: 0, cached: 0 };
+  if (config.ai.analyst.enabled === false) {
+    return { provider: 'degraded', eligible: 0, called: 0, cached: 0, degradeReason: 'ANALYST_DISABLED' };
   }
-  const providerStatus = aiProviderStatus({ requested: 'deepseek' });
-  if (providerStatus.fallback) {
-    return { provider: 'heuristic', eligible: 0, called: 0, cached: 0, fallbackReason: providerStatus.fallbackReason };
+  const degradeReason = degradeReasonNow();
+  if (degradeReason) {
+    // FAIL-CLOSED: no verdicts while degraded, so no entry can be confirmed.
+    return { provider: 'degraded', eligible: 0, called: 0, cached: 0, degradeReason };
   }
 
   const now = Date.now();
@@ -585,18 +590,16 @@ export async function warmAnalystCache(candidates = [], { regime = null } = {}) 
 
 /** On-demand verdict for POST /api/ai/analyze. Ignores the cache, honours the budget. */
 export async function reviewSignalNow(candidate = {}) {
-  const settings = safeAiSettings();
-  if (settings.provider !== 'deepseek') {
+  const degradeReason = config.ai.analyst.enabled === false ? 'ANALYST_DISABLED' : degradeReasonNow();
+  if (degradeReason) {
+    // DeepSeek is always the brain; ai.provider is ignored for trade analysis.
     return {
       ok: false,
-      provider: 'heuristic',
-      code: 'AI_PROVIDER_HEURISTIC',
-      message: `Active AI provider is "${settings.provider}". Switch ai.provider to "deepseek" (PATCH /api/settings) for a live verdict.`,
+      provider: 'degraded',
+      degraded: true,
+      code: degradeReason,
+      message: `DeepSeek-unverified (${degradeReason}) - no verdict while degraded (fail-closed)`,
     };
-  }
-  const providerStatus = aiProviderStatus({ requested: 'deepseek' });
-  if (providerStatus.fallback) {
-    return { ok: false, provider: 'heuristic', code: 'DEEPSEEK_UNAVAILABLE', message: providerStatus.fallbackReason || 'DeepSeek unavailable' };
   }
   if (!budgetAvailable()) {
     return {
@@ -608,7 +611,13 @@ export async function reviewSignalNow(candidate = {}) {
   }
   const verdict = await runReview(candidate);
   if (!verdict) {
-    return { ok: false, provider: 'deepseek', code: state.lastErrorCode || 'DEEPSEEK_ERROR', message: state.lastError || 'DeepSeek review failed' };
+    return {
+      ok: false,
+      provider: 'degraded',
+      degraded: true,
+      code: state.lastErrorCode || 'DEEPSEEK_ERROR',
+      message: state.lastError || 'DeepSeek review failed',
+    };
   }
   return { ok: true, provider: 'deepseek', verdict };
 }
@@ -616,18 +625,26 @@ export async function reviewSignalNow(candidate = {}) {
 /** Runtime status for /api/health, /api/ai/status and the Settings screen. */
 export function getAnalystStatus() {
   const settings = safeAiSettings();
-  const providerStatus = aiProviderStatus({ requested: settings.provider });
+  const degradeReason = config.ai.analyst.enabled === false ? 'ANALYST_DISABLED' : degradeReasonNow();
+  const degraded = Boolean(degradeReason);
   const now = Date.now();
   return {
     enabled: config.ai.analyst.enabled !== false,
-    requestedProvider: settings.provider,
-    provider: providerStatus.provider,
-    model: providerStatus.model,
-    mode: providerStatus.mode,
-    fallback: providerStatus.fallback,
-    fallbackReason: providerStatus.fallbackReason,
-    keyConfigured: providerStatus.keyConfigured,
-    role: 'confirm-or-veto on engine entries (never creates entries, never blocks exits)',
+    requestedProvider: settings.provider, // stored ai.provider - IGNORED for trade analysis
+    provider: degraded ? 'degraded' : 'deepseek',
+    model: deepseekModel(),
+    mode: degraded ? 'degraded-fail-closed' : 'deepseek-live',
+    fallback: degraded,
+    fallbackReason: degradeReason,
+    degraded,
+    degradeReason,
+    keyConfigured: deepSeekKeyConfigured(),
+    role: 'DeepSeek confirm-or-veto on engine entries (sole trade-analysis brain; FAIL-CLOSED while degraded; never blocks exits)',
+    brain: brainStatus({
+      ttlMinutes: config.ai.analyst.ttlMinutes,
+      maxCallsPerMinute: config.ai.analyst.maxCallsPerMinute,
+      maxSymbolsPerTick: config.ai.analyst.maxSymbolsPerTick,
+    }),
     cache: {
       symbols: state.cache.size,
       hits: state.counters.cacheHits,

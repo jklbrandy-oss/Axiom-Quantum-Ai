@@ -57,7 +57,7 @@ export default function ScannerPage() {
                   <th className="right">Liquidity</th>
                   <th className="right">RSI</th>
                   <th>Trend</th>
-                  <th className="right">Whale Flow</th>
+                  <th className="right" title="No verified on-chain whale-flow feed is connected - the value is UNKNOWN and excluded from the quant score">Whale Flow</th>
                   <th>Quant</th>
                   <th>Risk</th>
                   <th>Status</th>
@@ -75,7 +75,7 @@ export default function ScannerPage() {
                     <td className="right mono">{fmtCompact(s.liquidity)}</td>
                     <td className="right mono">{s.rsi !== null && s.rsi !== undefined ? s.rsi.toFixed(1) : '—'}</td>
                     <td className="muted">{s.trend}</td>
-                    <td className={cx('right mono', signClass(s.data?.netFlowUsd))}>{fmtCompact(s.data?.netFlowUsd ?? 0)}</td>
+                    <td className="right muted small">{s.data?.flowBias ?? 'UNKNOWN'}</td>
                     <td><ScoreBar score={s.quantScore} /></td>
                     <td><span className={cx('badge', riskBadge(s.riskLevel))}>{s.riskLevel}</span></td>
                     <td><span className={cx('badge', statusBadge(s.status))}>{s.status}</span></td>
@@ -94,10 +94,13 @@ export default function ScannerPage() {
             actions={<span className={cx('badge', statusBadge(active.status))}>{active.status} · quant {active.quantScore.toFixed(1)}</span>}
           >
             <div className="stack-sm">
-              <ScoreLine label="Liquidity (25%)" value={active.liquidityScore} />
-              <ScoreLine label="Momentum (30%)" value={active.momentumScore} />
-              <ScoreLine label="Volatility (20%)" value={active.volatilityScore} />
-              <ScoreLine label="Whale Flow (25%)" value={active.whaleScore} />
+              <ScoreLine label="Liquidity (33%)" value={active.liquidityScore} />
+              <ScoreLine label="Momentum (40%)" value={active.momentumScore} />
+              <ScoreLine label="Volatility (27%)" value={active.volatilityScore} />
+              <div className="row spread" style={{ marginTop: 4 }}>
+                <span className="muted small">Whale flow (excluded · UNKNOWN)</span>
+                <span className="muted small">—</span>
+              </div>
               <div className="row spread" style={{ marginTop: 4 }}>
                 <span className="muted small">Composite quant score</span>
                 <Badge tone={active.quantScore >= 65 ? 'green' : active.quantScore >= 45 ? 'cyan' : 'amber'}>{active.quantScore.toFixed(1)}</Badge>
@@ -116,9 +119,11 @@ export default function ScannerPage() {
               <dt>Volume ratio</dt>
               <dd>{active.data?.volumeRatio !== null && active.data?.volumeRatio !== undefined ? active.data.volumeRatio.toFixed(2) : '—'}</dd>
               <dt>Flow bias</dt>
-              <dd>{active.data?.flowBias ?? 'NEUTRAL'}</dd>
+              <dd>{active.data?.flowBias ?? 'UNKNOWN'}</dd>
               <dt>Net whale flow</dt>
-              <dd className={signClass(active.data?.netFlowUsd)}>{fmtCompact(active.data?.netFlowUsd ?? 0)}</dd>
+              <dd className="muted">
+                {active.data?.netFlowUsd === null || active.data?.netFlowUsd === undefined ? 'UNKNOWN' : fmtCompact(active.data.netFlowUsd)}
+              </dd>
               <dt>EMA 12 / EMA 26</dt>
               <dd>
                 {fmtPrice(active.data?.ema12)} / {fmtPrice(active.data?.ema26)}

@@ -14,6 +14,7 @@ import {
   parseStructuredJson,
   transportStatus,
 } from './aiProviders.js';
+import { brainStatus } from './tradeBrain.js';
 
 const log = createLogger('ai:intelligence');
 
@@ -94,7 +95,7 @@ export function generateInsights({ regime, scans, summary, account, flows, riskC
     insights.push({
       kind: 'opportunity',
       title: `Top scanner candidate: ${top.symbol} (quant score ${top.quantScore.toFixed(0)})`,
-      body: `${top.name} leads ${qualified.length} qualified tokens. 24h ${fmtPct(top.change24h)}, 1h ${fmtPct(top.change1h)}, RSI ${top.rsi !== null ? top.rsi.toFixed(1) : 'n/a'}, trend ${String(top.trend).toLowerCase()}, whale bias ${top.data?.flowBias ?? 'NEUTRAL'} (${fmtUsd(top.data?.netFlowUsd ?? 0)}).`,
+      body: `${top.name} leads ${qualified.length} qualified tokens. 24h ${fmtPct(top.change24h)}, 1h ${fmtPct(top.change1h)}, RSI ${top.rsi !== null ? top.rsi.toFixed(1) : 'n/a'}, trend ${String(top.trend).toLowerCase()}. Whale flow is UNKNOWN (no verified feed) and excluded from the score.`,
       severity: 'opportunity',
       confidence: Math.min(0.9, top.quantScore / 100),
       symbol: top.symbol,
@@ -112,29 +113,9 @@ export function generateInsights({ regime, scans, summary, account, flows, riskC
     });
   }
 
-  const topAccum = flows.find((f) => f.bias === 'ACCUMULATION');
-  const topDist = flows.find((f) => f.bias === 'DISTRIBUTION');
-  if (topAccum) {
-    insights.push({
-      kind: 'whale',
-      title: `Whale accumulation detected in ${topAccum.symbol}`,
-      body: `Tracked wallets show ${fmtUsd(topAccum.netUsd)} net inflow into ${topAccum.symbol} (${fmtUsd(topAccum.buyUsd)} bought vs ${fmtUsd(topAccum.sellUsd)} sold). This feeds the Whale Flow strategy vote.`,
-      severity: 'opportunity',
-      confidence: 0.62,
-      symbol: topAccum.symbol,
-      meta: topAccum,
-    });
-  } else if (topDist) {
-    insights.push({
-      kind: 'whale',
-      title: `Whale distribution detected in ${topDist.symbol}`,
-      body: `Tracked wallets show ${fmtUsd(Math.abs(topDist.netUsd))} net outflow from ${topDist.symbol}. Long setups on this name carry elevated smart-money headwind.`,
-      severity: 'warn',
-      confidence: 0.6,
-      symbol: topDist.symbol,
-      meta: topDist,
-    });
-  }
+  // Whale-flow / smart-money insights are NOT generated from the simulated
+  // wallet ledger: the flow feed is UNKNOWN. Only a verified feed may produce
+  // them (none is connected), so the deterministic writer stays silent here.
 
   const dayLossLimit = -Math.abs(riskConfig.maxDailyLossPct);
   if (account.dayPnlPct <= dayLossLimit * 0.6 || account.maxDrawdownPct <= dayLossLimit) {
@@ -225,14 +206,14 @@ function safeAiSettings() {
 
 function intelligenceNote(status, aiSettings) {
   if (status.fallback) {
-    return `DeepSeek is selected (ai.provider=deepseek) but unavailable: ${status.fallbackReason}. The local heuristic analyst is deciding.`;
+    return `DeepSeek is unavailable: ${status.fallbackReason}. Trade analysis is FAIL-CLOSED (no entries) and the local heuristic writer only produces non-executing insights.`;
   }
   if (status.provider === 'deepseek') {
-    return 'DeepSeek analyst is active: confirm-or-veto on scanner/strategy entries, insight writer and new-listing desk reviewer. Paper-only.';
+    return 'DeepSeek is the sole trade-analysis brain (new-listing desk review + scanner verdict) and writes the insights. Paper-only.';
   }
   return aiSettings.provider === 'heuristic'
-    ? 'Local heuristic analyst is active (no external calls). Set ai.provider=deepseek in Settings to attach the external LLM analyst.'
-    : 'Local heuristic analyst is active.';
+    ? 'Local heuristic insight writer is active (no external calls). DeepSeek is still the sole trade-analysis brain for decisions and fails closed while unconfigured.'
+    : 'Local heuristic insight writer is active.';
 }
 
 /**
@@ -256,6 +237,7 @@ export function describeIntelligence() {
     autoInsights: aiSettings.autoInsights !== false,
     paperOnly: true,
     note: intelligenceNote(status, aiSettings),
+    tradeAnalysis: brainStatus(),
     transport: transportStatus(),
   };
 }
@@ -352,7 +334,9 @@ function buildInsightContext({ regime, scans, summary, account, flows, riskConfi
           maxPositionPct: asNum(riskConfig.maxPositionPct),
         }
       : null,
-    whaleFlows: (flows || []).slice(0, 6).map((f) => ({ symbol: f.symbol, bias: f.bias, netUsd: asNum(f.netUsd), txCount: f.txCount ?? 0 })),
+    // Whale flow is UNKNOWN (the tracked-wallet ledger is simulated): never send
+    // simulated flows to the insight writer.
+    whaleFlows: { available: false, dataSource: 'UNKNOWN', bias: 'UNKNOWN', note: 'No verified on-chain flow feed is connected - excluded' },
     scans: ranked,
   };
 }

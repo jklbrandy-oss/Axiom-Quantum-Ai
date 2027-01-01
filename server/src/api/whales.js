@@ -1,4 +1,6 @@
 // Whale tracking routes: wallet roster, net flows and simulated activity.
+// SIMULATED DISPLAY ONLY: the tracked-wallet ledger and its flows are modelled
+// and never used in any trade decision (decision-grade flow is UNKNOWN).
 import { Router } from 'express';
 import { getWhaleSummary, getWallets, getAllFlows, getWhaleActivity } from '../services/whaleTracker.js';
 import { wrap, int } from './helpers.js';
@@ -15,6 +17,9 @@ router.get(
       flows: getAllFlows(),
       activity: getWhaleActivity(limit),
       dataSource: 'simulated',
+      simulated: true,
+      usedInDecisions: false,
+      note: 'Simulated whale activity for display only - never used in any trade decision',
       ts: Date.now(),
     });
   })

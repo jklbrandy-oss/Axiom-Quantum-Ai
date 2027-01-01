@@ -43,6 +43,17 @@ export default function WhalesPage() {
         />
       </div>
 
+      <Panel
+        title="Simulated Whale Ledger"
+        actions={<Badge tone="amber">SIMULATED · display only · not used in any decision</Badge>}
+      >
+        <div className="small muted">
+          No verified on-chain whale-flow feed is connected. Every number on this page comes from the built-in simulator and is
+          excluded from trade decisions: DeepSeek (the sole trade-analysis brain) receives an explicit <span className="mono">UNKNOWN</span> flow
+          field and the Whale Flow strategy is locked off.
+        </div>
+      </Panel>
+
       <div className="grid grid-2">
         <Panel
           title="Net Flow by Token"

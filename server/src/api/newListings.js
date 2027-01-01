@@ -54,9 +54,12 @@ router.get(
         minNetUsd: configs.smartMoney.minNetUsd,
         minWalletsAccumulating: configs.smartMoney.minWalletsAccumulating,
         minSellPressureUsd: configs.smartMoney.minSellPressureUsd,
-        rule: 'ACCUMULATING = +15% confidence, DISTRIBUTING = SKIP',
+        active: false,
+        rule: 'UNKNOWN: no verified wallet feed - the simulated ledger is display-only and never skips or boosts a trade',
       },
       dataSource: 'simulated',
+      simulated: true,
+      usedInDecisions: false,
       ts: Date.now(),
     });
   })
@@ -77,8 +80,10 @@ router.get(
         maxPostAgeMinutes: configs.social.maxPostAgeMinutes,
         minMentions1h: configs.social.minMentions1h,
         confidenceBonusPct: configs.social.confidenceBonusPct,
-        rule: `Verified socials above thresholds = +${configs.social.confidenceBonusPct}% confidence`,
+        active: false,
+        rule: 'UNKNOWN: no verified social feed - mentions/velocity/sentiment are not simulated and carry no weight (bonus always 0%)',
       },
+      dataSource: 'UNKNOWN',
       ts: now,
     });
   })

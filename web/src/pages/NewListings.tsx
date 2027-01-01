@@ -22,7 +22,6 @@ const STATUS_TONE: Record<string, string> = {
 };
 
 const ACTION_TONE: Record<string, string> = { BUY: 'green', SELL: 'red', HOLD: 'amber', NO_TRADE: 'muted' };
-const SM_TONE: Record<string, string> = { ACCUMULATING: 'green', DISTRIBUTING: 'red', NEUTRAL: 'muted' };
 
 const statusTone = (status: string) => STATUS_TONE[status] ?? 'muted';
 const statusLabel = (status: string) => String(status || '').replace(/_/g, ' ');
@@ -103,9 +102,10 @@ export default function NewListingsPage() {
         <strong>New-Listing Desk (paper only).</strong> Entries fire only while a coin is ~{windowInfo.hours ?? 4}h old (entry band{' '}
         {entryBand.label}, configurable). Every launch is filtered in order: entry band → honeypot hard-skips (
         {(rules.honeypot?.rules ?? []).length || 8} rules + young-listing guard) → risk-pill ceiling (
-        {rules.riskPill?.maxRiskPill ?? 20}%) → smart-money tracker (+{rules.smartMoney?.accumulatingBonusPct ?? 15}% /
-        skip on distribution) → social monitor (+{rules.social?.confidenceBonusPct ?? 10}%) → DeepSeek approval (BUY / HOLD / SELL /
-        NO_TRADE). Approved entries execute in the paper account only, with a{' '}
+        {rules.riskPill?.maxRiskPill ?? 20}%) → <strong>DeepSeek review</strong> (BUY / HOLD / SELL / NO_TRADE - the sole
+        trade-analysis brain). Social momentum and smart-money flow are UNKNOWN (no verified feeds) and carry no weight.
+        While DeepSeek is degraded the desk is FAIL-CLOSED: no entry is opened and the local heuristic verdict is advisory-only.
+        Approved entries execute in the paper account only, with a{' '}
         {ladder.map((l: any) => `${l.pct}%`).join(' / ') || '1.5% / 3.0% / 4.5%'} take-profit ladder and a{' '}
         {riskRules.deskStopLossPct ?? 1.5}% stop. Live trading is not implemented.
       </Notice>
@@ -127,8 +127,8 @@ export default function NewListingsPage() {
           tone={Number(stats.candidates) > 0 ? 'pos' : undefined}
           sub={
             <span>
-              hard skips: honeypot {stats.honeypotSkips ?? skipCounts.honeypot ?? 0} · risk-pill {stats.riskPillSkips ?? 0} · smart-money{' '}
-              {stats.smartMoneySkips ?? 0}
+              hard skips: honeypot {stats.honeypotSkips ?? skipCounts.honeypot ?? 0} · risk-pill {stats.riskPillSkips ?? 0} · DeepSeek degraded{' '}
+              {ai.degraded ? 'YES (fail-closed)' : 'no'}
             </span>
           }
         />
@@ -250,15 +250,12 @@ export default function NewListingsPage() {
                         {fmtNum(row.riskPill ?? 0, 0)}%<div className="dim small">{row.riskPillKey}</div>
                       </td>
                       <td>
-                        <Badge tone={SM_TONE[sm.verdict] ?? 'muted'}>{sm.verdict ?? 'NEUTRAL'}</Badge>
-                        <div className="small">
-                          <span className={cx('mono', signClass(sm.netUsd))}>{fmtCompact(sm.netUsd ?? 0)}</span>
-                          {sm.bonusPct ? <span className="pos"> +{sm.bonusPct}%</span> : null}
-                        </div>
+                        <Badge tone="muted">{sm.verdict ?? 'UNKNOWN'}</Badge>
+                        <div className="dim small" title={sm.summary}>no verified feed</div>
                       </td>
                       <td>
-                        {soc.qualifies ? <Badge tone="green">+{soc.bonusPct}%</Badge> : <Badge tone="muted">no signal</Badge>}
-                        <div className="dim small">{fmtNum(soc.score ?? 0, 0)} score</div>
+                        <Badge tone="muted">UNKNOWN</Badge>
+                        <div className="dim small" title={soc.summary}>no verified feed</div>
                       </td>
                       <td>
                         {aiRow ? (
@@ -267,6 +264,9 @@ export default function NewListingsPage() {
                             <div className="dim small">
                               {fmtNum(aiRow.confidence ?? 0, 1)} conf · {aiRow.provider}
                             </div>
+                            {aiRow.degraded ? (
+                              <div className="warn-text small">degraded ({aiRow.degradeReason ?? 'UNKNOWN'}) · advisory only</div>
+                            ) : null}
                           </>
                         ) : (
                           <span className="muted small">awaiting review</span>
@@ -343,10 +343,8 @@ export default function NewListingsPage() {
                   <Badge tone={Number(detail.riskPill) > Number(rules.riskPill?.maxRiskPill ?? 20) ? 'red' : 'muted'}>
                     Risk pill {fmtNum(detail.riskPill, 0)}% ({detail.riskPillKey})
                   </Badge>
-                  <Badge tone={SM_TONE[detail.smartMoney?.verdict] ?? 'muted'}>{detail.smartMoney?.verdict}</Badge>
-                  <Badge tone={detail.social?.qualifies ? 'green' : 'muted'}>
-                    Social {detail.social?.qualifies ? `+${detail.social?.bonusPct}%` : 'none'}
-                  </Badge>
+                  <Badge tone="muted">Smart money {detail.smartMoney?.verdict ?? 'UNKNOWN'}</Badge>
+                  <Badge tone="muted">Social UNKNOWN</Badge>
                   <span className="muted small">listed {timeAgo(detail.listedAt)}</span>
                 </div>
                 <div className="list">
@@ -380,7 +378,11 @@ export default function NewListingsPage() {
           </Panel>
           <Panel
             title={`DeepSeek Review - ${selected}`}
-            actions={<Badge tone={ai.configured ? 'green' : 'amber'}>{ai.mode === 'live' ? 'live API' : 'heuristic'}</Badge>}
+            actions={
+              <Badge tone={ai.degraded ? 'amber' : ai.configured ? 'green' : 'amber'}>
+                {ai.degraded ? `degraded (${ai.degradeReason ?? 'UNKNOWN'}) - fail-closed` : ai.mode === 'live' ? 'live API' : 'not configured'}
+              </Badge>
+            }
           >
             {!detail ? (
               <Empty>Loading review…</Empty>
@@ -448,13 +450,13 @@ export default function NewListingsPage() {
           actions={
             <>
               <Badge tone="purple">{cohort.cohortSize ?? 0} wallets</Badge>
-              <Badge tone="amber">+{rules.smartMoney?.accumulatingBonusPct ?? 15}% accumulation</Badge>
-              <span className="muted small">simulated flow</span>
+              <Badge tone="amber">SIMULATED · display only</Badge>
+              <span className="muted small">not used in any decision</span>
             </>
           }
         >
           {smartBoard.length === 0 ? (
-            <Empty>No smart-money flow tracked yet.</Empty>
+            <Empty>No simulated smart-money activity modelled yet.</Empty>
           ) : (
             <div className="list">
               {smartBoard.map((s: any) => (
@@ -463,29 +465,24 @@ export default function NewListingsPage() {
                     {s.symbol}
                     <small>{s.category}</small>
                   </span>
-                  <Badge tone={SM_TONE[s.verdict] ?? 'muted'}>{s.verdict}</Badge>
-                  <span className={cx('mono small', signClass(s.netUsd))} style={{ minWidth: 64, textAlign: 'right' }}>
-                    {fmtCompact(s.netUsd)}
+                  <Badge tone="muted">UNKNOWN</Badge>
+                  <span className="dim small mono" style={{ minWidth: 90, textAlign: 'right' }} title="simulated ledger value">
+                    sim {fmtCompact(s.netUsd)}
                   </span>
                   <span className="dim small mono" style={{ minWidth: 64, textAlign: 'right' }}>
                     {s.walletsAccumulating}▲ / {s.walletsDistributing}▼
                   </span>
-                  {s.skip ? (
-                    <Badge tone="red">SKIP</Badge>
-                  ) : s.bonusPct ? (
-                    <Badge tone="green">+{s.bonusPct}%</Badge>
-                  ) : (
-                    <span className="muted small" style={{ minWidth: 40, textAlign: 'right' }}>
-                      0%
-                    </span>
-                  )}
+                  <span className="muted small" style={{ minWidth: 40, textAlign: 'right' }}>
+                    0%
+                  </span>
                 </div>
               ))}
             </div>
           )}
           <div className="small muted" style={{ marginTop: 8 }}>
-            Net flow {fmtCompact(cohort.grossTrackedUsd ?? 0)} across {cohort.listingsTracked ?? 0} listings from tracked smart-money wallets.
-            Accumulation adds +{rules.smartMoney?.accumulatingBonusPct ?? 15}% confidence; net distribution hard-skips the listing.
+            The ledger above is SIMULATED ({fmtCompact(cohort.grossTrackedUsd ?? 0)} across {cohort.listingsTracked ?? 0} listings) and exists
+            for display only. Decision-grade smart-money flow is UNKNOWN - no verified wallet feed is connected, so it never skips and never
+            boosts a trade; confidence is 0%.
           </div>
         </Panel>
 
@@ -493,13 +490,13 @@ export default function NewListingsPage() {
           title="Social Signal Monitor"
           actions={
             <>
-              <Badge tone="cyan">+{rules.social?.confidenceBonusPct ?? 10}% qualifying</Badge>
+              <Badge tone="muted">UNKNOWN · no verified feed</Badge>
               <span className="muted small">refresh 5s · polled on desk tick</span>
             </>
           }
         >
           {socialBoard.length === 0 ? (
-            <Empty>No social telemetry yet.</Empty>
+            <Empty>No social profiles on file.</Empty>
           ) : (
             <div className="list">
               {socialBoard.map((s: any) => (
@@ -508,27 +505,21 @@ export default function NewListingsPage() {
                     {s.symbol}
                     <small>{s.category}</small>
                   </span>
-                  <span style={{ width: 90 }}>
-                    <Meter value={s.score ?? 0} max={100} tone={s.qualifies ? 'green' : s.score >= 45 ? undefined : 'amber'} />
-                  </span>
-                  <span className="mono small" style={{ minWidth: 30, textAlign: 'right' }}>
-                    {fmtNum(s.score, 0)}
-                  </span>
+                  <Badge tone={s.verified ? 'cyan' : 'muted'}>{s.verified ? 'verified profile' : 'profile on file'}</Badge>
                   <span className="dim small" style={{ minWidth: 112, textAlign: 'right' }}>
                     {fmtCompact(s.followers)} fol · {fmtNum(s.engagementRate, 1)}%
                   </span>
-                  <span className="dim small" style={{ minWidth: 118, textAlign: 'right' }}>
-                    {s.mentions1h}/h {signClass(s.velocityPct)} {fmtPct(s.velocityPct, 0)}
+                  <span className="muted small" style={{ minWidth: 130, textAlign: 'right' }} title="mentions/h, velocity and sentiment are NOT simulated">
+                    mentions UNKNOWN
                   </span>
-                  {s.qualifies ? <Badge tone="green">+{s.bonusPct}%</Badge> : <Badge tone="muted">no signal</Badge>}
+                  <Badge tone="muted">0%</Badge>
                 </div>
               ))}
             </div>
           )}
           <div className="small muted" style={{ marginTop: 8 }}>
-            A listing qualifies on {rules.social?.minFollowers ?? '—'}+ followers with {rules.social?.minEngagementRate ?? '—'}%+ engagement
-            (or sustained mention velocity). Qualifying listings carry +{rules.social?.confidenceBonusPct ?? 10}% confidence into the
-            DeepSeek approval prompt.
+            No verified social feed is connected: mentions/h, mention velocity and sentiment are UNKNOWN and are never simulated.
+            Only the static profile facts above are shown - the social bonus is always 0% and carries no weight in any decision.
           </div>
         </Panel>
       </div>
@@ -536,7 +527,9 @@ export default function NewListingsPage() {
         title="DeepSeek Approval Feed"
         actions={
           <>
-            <Badge tone={ai.configured ? 'green' : 'amber'}>{ai.mode === 'live' ? `${ai.model} (live)` : 'heuristic fallback'}</Badge>
+            <Badge tone={ai.degraded ? 'amber' : ai.configured ? 'green' : 'amber'}>
+              {ai.degraded ? `degraded (${ai.degradeReason ?? 'UNKNOWN'}) - fail-closed` : `${ai.model} (live)`}
+            </Badge>
             <span className="muted small">
               {approvalStats.total ?? 0} logged · {approvalStats.acted ?? 0} executed in paper · avg decision conf{' '}
               {fmtNum(approvalStats.avgDecisionConfidence ?? 0, 1)}
@@ -578,6 +571,7 @@ export default function NewListingsPage() {
                     <td className="small">
                       {a.provider}
                       {a.fallback ? <span className="warn-text"> (fallback)</span> : null}
+                      {a.degraded ? <div className="warn-text">degraded: {a.degradeReason ?? 'UNKNOWN'} · advisory only</div> : null}
                       <div className="dim small">{a.latencyMs != null ? `${a.latencyMs}ms` : 'instant'}</div>
                     </td>
                     <td>

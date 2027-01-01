@@ -6,9 +6,16 @@
 //                             are TOO_YOUNG, older ones EXPIRED - never traded.
 //   2. Honeypot filters     - 8 hard-skip rules (+ young-listing guard)
 //   3. Risk-pill rule       - any rug/mint/freeze/LP pill above maxRiskPill = SKIP
-//   4. Smart-money tracker  - DISTRIBUTING = SKIP, ACCUMULATING = +15% confidence
-//   5. Social monitor       - verified socials = +10% confidence (SPAWN-pool aware)
-//   6. DeepSeek approval    - BUY / SELL / HOLD / NO_TRADE for gate survivors
+//   4. Smart-money tracker  - UNKNOWN: no verified wallet feed is connected, so
+//                             the simulator is display-only (usedInDecisions:false)
+//                             and there is NO smart-money skip or bonus any more
+//   5. Social monitor       - UNKNOWN: no verified social feed is connected, so
+//                             mentions/velocity/sentiment are null and the bonus
+//                             is always 0% (nothing is simulated for decisions)
+//   6. DeepSeek approval    - BUY / SELL / HOLD / NO_TRADE for gate survivors.
+//                             DeepSeek is the SOLE analysis brain and the gate
+//                             is FAIL-CLOSED: while it is degraded the heuristic
+//                             verdict is advisory-only and no entry is opened.
 // Survivors are executed PAPER-ONLY with the 1.5% / 3.0% / 4.5% take-profit
 // ladder (40/35/25%) and a 1.0% trailing stop armed after TP1.
 import { config } from '../config/index.js';
@@ -26,6 +33,7 @@ import {
   getSmartMoneyCohortSummary,
 } from './smartMoney.js';
 import { reviewListingTrade, listApprovals, getApprovalStats, getDeepSeekStatus, markApprovalActed } from './deepSeek.js';
+import { executionAllowed } from './tradeBrain.js';
 import {
   getDeskConfig,
   getHoneypotConfig,
@@ -273,7 +281,9 @@ export function readDeskConfigs() {
 }
 
 // Deterministic gates for one listing, in priority order:
-// open position -> ~4h entry band -> honeypot -> risk pill -> smart money.
+// open position -> ~4h entry band -> honeypot -> risk pill -> live feed.
+// There is no smart-money gate: the smart-money/social signals are UNKNOWN
+// (no verified feed connected), so only DeepSeek's verdict can allow an entry.
 // An open position stays IN_POSITION after the band closes so DeepSeek keeps
 // reviewing it for an ai_exit; only ENTRIES are restricted to the band.
 export function evaluateListing({ listing, provider, configs, now = Date.now(), prices = null }) {
@@ -283,7 +293,7 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   const inWindow = ageState.inBand; // inside the ~4h entry band (3h55m-4h05m default)
   const honeypot = evaluateHoneypot({ listing, filters: configs.honeypot, now });
   const social = evaluateSocial({ listing, config: configs.social, now });
-  const smartMoney = getSmartMoneySignal(listing.symbol, configs.smartMoney);
+  const smartMoney = getSmartMoneySignal(listing.symbol);
   const pill = riskPillSummary(listing);
   const riskPillSkip = pill.max > Number(configs.desk.maxRiskPill);
   const ticker = provider.getListingTicker(listing.symbol);
@@ -324,10 +334,10 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   } else if (riskPillSkip) {
     status = 'RISK_PILL_SKIP';
     reason = `Risk pill '${pill.worstKey}' at ${pill.max}% exceeds the ${configs.desk.maxRiskPill}% ceiling`;
-  } else if (smartMoney.skip) {
-    status = 'SMART_MONEY_SKIP';
-    reason = smartMoney.summary;
   }
+  // NOTE: there is no smart-money gate any more. The smart-money ledger is a
+  // labelled simulator and no verified wallet feed is connected, so the signal
+  // is UNKNOWN - DeepSeek (the sole trade-analysis brain) makes the call.
   return {
     symbol: listing.symbol,
     listing,
@@ -360,12 +370,10 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
 // Only a real gate / position transition invalidates the cached verdict; all
 // other re-reviews are throttled by the `aiRefreshMinutes` TTL (default 5m).
 function aiInputSignature(ev) {
-  return [
-    ev.honeypot.passed ? 'hp' : `hp_fail:${ev.honeypot.failedRules.length}`,
-    ev.smartMoney.verdict,
-    ev.social.qualifies ? 'soc' : 'nosoc',
-    ev.position ? 'in_pos' : 'flat',
-  ].join('|');
+  // Only real, decision-relevant state busts the cache. Social momentum and
+  // smart-money flow are UNKNOWN (no verified feeds), so they are not part of
+  // the signature.
+  return [ev.honeypot.passed ? 'hp' : `hp_fail:${ev.honeypot.failedRules.length}`, ev.position ? 'in_pos' : 'flat'].join('|');
 }
 
 // Hard floor between two LLM calls for the same token, even when a simulated
@@ -523,9 +531,13 @@ function tryEnter({ ev, review, configs, now, prices }) {
         approvalId: review?.id ?? null,
         confidenceScale: convScale,
         category: ev.listing.category,
-        socialBonusPct: ev.social.bonusPct,
-        smartMoneyVerdict: ev.smartMoney.verdict,
-        smartMoneyNetUsd: ev.smartMoney.netUsd,
+        // Social momentum and smart-money flow are UNKNOWN (no verified feeds);
+        // the entry was authorised by a live, non-degraded DeepSeek verdict.
+        brainProvider: review?.provider ?? null,
+        brainDegraded: Boolean(review?.degraded),
+        socialBonusPct: 0,
+        smartMoneyVerdict: 'UNKNOWN',
+        smartMoneyNetUsd: null,
         honeypotPassed: ev.honeypot.passed,
       },
     },
@@ -598,17 +610,64 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
           else if (ev.status === 'NON_LIVE_SKIP') state.skipCounts.nonLive += 1;
           else if (ev.status === 'HONEYPOT_SKIP') state.skipCounts.honeypot += 1;
           else if (ev.status === 'RISK_PILL_SKIP') state.skipCounts.riskPill += 1;
-          else if (ev.status === 'SMART_MONEY_SKIP') state.skipCounts.smartMoney += 1;
           pushDecision({ symbol: ev.symbol, status: ev.status, action: 'SKIP', detail: ev.reason });
         } else if (ev.status === 'CANDIDATE' && prev) {
-          pushDecision({ symbol: ev.symbol, status: ev.status, action: 'CANDIDATE', detail: `Inside the ${band.label} entry band + honeypot + risk-pill + smart-money gates passed` });
+          pushDecision({ symbol: ev.symbol, status: ev.status, action: 'CANDIDATE', detail: `Inside the ${band.label} entry band + honeypot + risk-pill gates passed - awaiting DeepSeek review` });
         }
       }
       if (!configs.desk.enabled || !ev.needsReview) continue;
       const { review, fresh } = await reviewCandidate({ ev, configs, now });
       ev.review = review;
       if (fresh) {
-        pushDecision({ symbol: ev.symbol, status: ev.status, action: review.action, confidence: review.confidence, detail: review.rationale, approvalId: review.id, provider: review.provider });
+        pushDecision({
+          symbol: ev.symbol,
+          status: ev.status,
+          action: review.action,
+          confidence: review.confidence,
+          detail: review.rationale,
+          approvalId: review.id,
+          provider: review.provider,
+          degraded: Boolean(review.degraded),
+          degradeReason: review.degradeReason ?? null,
+        });
+      }
+      // FAIL-CLOSED: a degraded verdict (missing key, 401/402/429, timeout,
+      // invalid JSON - the heuristic reviewer is advisory-only) can never open
+      // or close a paper position. The skip is recorded explicitly.
+      if (review.degraded && !review.executable) {
+        if (fresh) {
+          pushDecision({
+            symbol: ev.symbol,
+            status: 'DEGRADED_SKIP',
+            action: 'SKIP',
+            confidence: review.confidence,
+            detail: `DeepSeek-unverified (${review.degradeReason ?? 'DEGRADED'}): entry skipped - fail-closed, heuristic verdict is advisory-only`,
+            approvalId: review.id,
+            provider: review.provider,
+            degraded: true,
+            degradeReason: review.degradeReason ?? null,
+          });
+        }
+        if (ev.position && review.action === 'SELL') {
+          // A degraded AI exit is advisory only: the 1.5% stop, the trailing
+          // stop and the TP ladder keep managing the position.
+          const lastNotice = state.aiExitHoldAt.get(ev.symbol);
+          const reasonKey = review.degradeReason ?? 'DEGRADED';
+          if (!lastNotice || lastNotice.positionId !== ev.position.id || lastNotice.reason !== reasonKey || now - lastNotice.ts >= AI_MIN_REREVIEW_MS) {
+            state.aiExitHoldAt.set(ev.symbol, { positionId: ev.position.id, ts: now, reason: reasonKey });
+            pushDecision({
+              symbol: ev.symbol,
+              status: ev.status,
+              action: 'HOLD',
+              confidence: review.confidence,
+              detail: `AI SELL is advisory only (DeepSeek degraded: ${reasonKey}) - stop/trailing/TP stay active`,
+              approvalId: review.id,
+              degraded: true,
+              degradeReason: reasonKey,
+            });
+          }
+        }
+        continue;
       }
       if (ev.position && review.action === 'SELL') {
         // Minimum hold (Part 3b - discretionary AI exits ONLY): an AI SELL may
@@ -643,7 +702,16 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
       if (!ev.position && review.action === 'BUY' && !state.pending.has(ev.symbol)) {
         state.pending.set(ev.symbol, {
           symbol: ev.symbol,
-          approval: { id: review.id, ts: review.ts, confidence: review.confidence, provider: review.provider, action: review.action, rationale: review.rationale },
+          approval: {
+            id: review.id,
+            ts: review.ts,
+            confidence: review.confidence,
+            provider: review.provider,
+            action: review.action,
+            rationale: review.rationale,
+            degraded: Boolean(review.degraded),
+            degradeReason: review.degradeReason ?? null,
+          },
           createdAt: now,
           expiresAt: now + Math.max(1, Number(configs.desk.pendingTtlMinutes) || 20) * 60_000,
           reason: 'Awaiting execution',
@@ -661,9 +729,32 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
         state.pending.delete(symbol);
         continue;
       }
-      if (!ev.inWindow || !ev.honeypot.passed || ev.riskPillSkip || ev.smartMoney.skip) {
+      if (!ev.inWindow || !ev.honeypot.passed || ev.riskPillSkip) {
         state.pending.delete(symbol);
         pushDecision({ symbol, status: ev.status, action: 'CANCELLED', detail: `Pending entry cancelled: ${ev.reason ?? 'gate no longer passes'}` });
+        continue;
+      }
+      // FAIL-CLOSED guard: a plan whose approval was produced while the brain
+      // was degraded can never fill.
+      if (
+        !executionAllowed({
+          action: plan.approval?.action,
+          provider: plan.approval?.provider,
+          degraded: Boolean(plan.approval?.degraded),
+          degradeReason: plan.approval?.degradeReason ?? null,
+          symbol,
+          surface: 'desk',
+        })
+      ) {
+        const nextReason = `DeepSeek-unverified (${plan.approval?.degradeReason ?? 'DEGRADED'}) - entry held (fail-closed)`;
+        if (!plan.held || plan.reason !== nextReason) {
+          plan.held = true;
+          plan.heldAt = now;
+          plan.reason = nextReason;
+          pushDecision({ symbol, status: 'HELD', action: 'HOLD', confidence: plan.approval.confidence, detail: `Paper entry held: ${nextReason}`, approvalId: plan.approval.id, degraded: true, degradeReason: plan.approval?.degradeReason ?? null });
+        } else {
+          plan.reason = nextReason;
+        }
         continue;
       }
       if (!configs.desk.enabled) break;
@@ -751,7 +842,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     const inWindow = ageState.inBand;
     const honeypot = evaluateHoneypot({ listing, filters: configs.honeypot, now });
     const social = evaluateSocial({ listing, config: configs.social, now });
-    const smartMoney = getSmartMoneySignal(listing.symbol, configs.smartMoney);
+    const smartMoney = getSmartMoneySignal(listing.symbol);
     const pill = riskPillSummary(listing);
     const riskPillSkip = pill.max > Number(configs.desk.maxRiskPill);
     const ticker = provider?.getListingTicker ? provider.getListingTicker(listing.symbol) : null;
@@ -783,18 +874,30 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     } else if (riskPillSkip) {
       status = 'RISK_PILL_SKIP';
       reason = `Risk pill '${pill.worstKey}' at ${pill.max}% exceeds the ${configs.desk.maxRiskPill}% ceiling`;
-    } else if (smartMoney.skip) {
-      status = 'SMART_MONEY_SKIP';
-      reason = smartMoney.summary;
     }
+    // No smart-money gate: the ledger is a labelled simulator and no verified
+    // wallet feed is connected, so the signal is UNKNOWN and excluded.
 
     const cached = state.aiCache.get(listing.symbol)?.review ?? null;
     const pending = state.pending.get(listing.symbol) ?? null;
     const ai = cached
-      ? { action: cached.action, confidence: cached.confidence, rationale: cached.rationale, checks: cached.checks, provider: cached.provider, model: cached.model, fallback: Boolean(cached.fallback), approvalId: cached.id, ts: cached.ts }
+      ? {
+          action: cached.action,
+          confidence: cached.confidence,
+          rationale: cached.rationale,
+          checks: cached.checks,
+          provider: cached.provider,
+          model: cached.model,
+          fallback: Boolean(cached.fallback),
+          degraded: Boolean(cached.degraded),
+          degradeReason: cached.degradeReason ?? null,
+          executable: Boolean(cached.executable),
+          approvalId: cached.id,
+          ts: cached.ts,
+        }
       : status === 'CANDIDATE' || status === 'IN_POSITION'
         ? null
-        : { action: 'NO_TRADE', confidence: 0, rationale: reason, checks: [], provider: 'gate', model: 'none', fallback: false, approvalId: null, ts: null };
+        : { action: 'NO_TRADE', confidence: 0, rationale: reason, checks: [], provider: 'gate', model: 'none', fallback: false, degraded: false, degradeReason: null, executable: false, approvalId: null, ts: null };
 
     return {
       symbol: listing.symbol,
@@ -856,6 +959,9 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
         summary: social.summary,
       },
       smartMoney: {
+        available: smartMoney.available,
+        dataSource: smartMoney.dataSource,
+        usedInDecisions: smartMoney.usedInDecisions,
         verdict: smartMoney.verdict,
         skip: smartMoney.skip,
         bonusPct: smartMoney.bonusPct,
@@ -936,8 +1042,20 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
         label: band.label,
         rule: `Entries only while the listing is ~${band.centerMinutes}m old (${band.label}); younger = TOO_YOUNG, older = EXPIRED`,
       },
-      smartMoney: { skipOnNetSelling: configs.smartMoney.skipOnNetSelling, accumulatingBonusPct: configs.smartMoney.confidenceBonusPct, minNetUsd: configs.smartMoney.minNetUsd },
-      social: { minFollowers: configs.social.minFollowers, minEngagementRate: configs.social.minEngagementRate, confidenceBonusPct: configs.social.confidenceBonusPct },
+      smartMoney: {
+        skipOnNetSelling: configs.smartMoney.skipOnNetSelling,
+        accumulatingBonusPct: configs.smartMoney.confidenceBonusPct,
+        minNetUsd: configs.smartMoney.minNetUsd,
+        active: false,
+        rule: 'UNKNOWN: no verified wallet feed - the simulated ledger is display-only and never skips or boosts a trade',
+      },
+      social: {
+        minFollowers: configs.social.minFollowers,
+        minEngagementRate: configs.social.minEngagementRate,
+        confidenceBonusPct: configs.social.confidenceBonusPct,
+        active: false,
+        rule: 'UNKNOWN: no verified social feed - mentions/velocity/sentiment are not simulated and carry no weight; the bonus is always 0%',
+      },
       nonLiveFeed: {
         requireLiveFeed: Boolean(configs.desk.requireLiveFeed),
         rule: configs.desk.requireLiveFeed

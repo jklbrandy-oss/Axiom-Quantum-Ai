@@ -1,7 +1,7 @@
 // Registry of configurable strategies, API providers and the token universe.
 import { execute, query, queryOne, transaction } from '../db/index.js';
 import { config, providerStatus } from '../config/index.js';
-import { STRATEGY_DEFINITIONS, STRATEGY_MAP } from './strategies.js';
+import { STRATEGY_DEFINITIONS, STRATEGY_MAP, isStrategyUnavailable } from './strategies.js';
 import { TOKENS } from '../data/universe.js';
 import { seedDefaults } from './settings.js';
 
@@ -18,19 +18,32 @@ export function seedStrategies() {
   transaction(() => {
     for (const def of STRATEGY_DEFINITIONS) {
       const existing = queryOne('SELECT * FROM strategies WHERE id = ?', [def.id]);
+      // Unavailable strategies (UNKNOWN input feed) can never be enabled, not
+      // even by a stale DB row - the seed forces them off on every boot.
+      const forcedOff = isStrategyUnavailable(def.id);
       if (!existing) {
         execute(
           'INSERT INTO strategies (id, name, description, enabled, weight, params, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [def.id, def.name, def.description, def.enabled ? 1 : 0, def.weight, JSON.stringify(def.params), now]
+          [def.id, def.name, def.description, def.enabled && !forcedOff ? 1 : 0, def.weight, JSON.stringify(def.params), now]
         );
       } else {
         const params = { ...def.params, ...parse(existing.params, {}) };
-        execute('UPDATE strategies SET name = ?, description = ?, params = ? WHERE id = ?', [
-          def.name,
-          def.description,
-          JSON.stringify(params),
-          def.id,
-        ]);
+        if (forcedOff) {
+          execute('UPDATE strategies SET name = ?, description = ?, params = ?, enabled = 0, updated_at = ? WHERE id = ?', [
+            def.name,
+            def.description,
+            JSON.stringify(params),
+            now,
+            def.id,
+          ]);
+        } else {
+          execute('UPDATE strategies SET name = ?, description = ?, params = ? WHERE id = ?', [
+            def.name,
+            def.description,
+            JSON.stringify(params),
+            def.id,
+          ]);
+        }
       }
     }
   });
@@ -40,11 +53,14 @@ export function getStrategyConfigs() {
   const rows = query('SELECT * FROM strategies ORDER BY rowid ASC');
   return rows.map((row) => {
     const def = STRATEGY_MAP.get(row.id);
+    const unavailable = isStrategyUnavailable(row.id);
     return {
       id: row.id,
       name: row.name,
       description: row.description,
-      enabled: Boolean(row.enabled),
+      enabled: unavailable ? false : Boolean(row.enabled),
+      unavailable,
+      unavailableReason: unavailable ? 'Input feed is UNKNOWN (simulated/absent) - strategy excluded from every vote' : null,
       weight: row.weight,
       params: { ...(def?.params || {}), ...parse(row.params, {}) },
       defaultParams: def?.params || {},
@@ -75,6 +91,8 @@ export function updateStrategy(id, patch = {}) {
   }
   let enabled = row ? Boolean(row.enabled) : def.enabled;
   if (patch.enabled !== undefined) enabled = Boolean(patch.enabled);
+  // Unavailable strategies (UNKNOWN input feed) stay locked off.
+  if (isStrategyUnavailable(id)) enabled = false;
   execute('UPDATE strategies SET enabled = ?, weight = ?, params = ?, updated_at = ? WHERE id = ?', [
     enabled ? 1 : 0,
     weight,

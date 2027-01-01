@@ -16,6 +16,7 @@ import * as whales from './whaleTracker.js';
 import { buildScan, saveScans } from './tokenScanner.js';
 import { computeRegime, runInsightPass } from './aiIntelligence.js';
 import { analystGate, markAnalystApplied, warmAnalystCache } from './aiAnalyst.js';
+import { unknownFlow } from './tradeBrain.js';
 import { canOpenPosition } from './riskManager.js';
 import { bootstrapDesk, deskTick, listingAgeState } from './newListingDesk.js';
 import { feedGate, noteFeedGateShadow } from './feedQuality.js';
@@ -401,8 +402,8 @@ export function runTick() {
     const prices = p.getPrices();
 
     whales.whaleTick({ prices, regime: state.regime?.code ?? 'CHOP' });
-    const flows = whales.getAllFlows();
-    const flowBySymbol = new Map(flows.map((f) => [f.symbol, f]));
+    // NOTE: the tracked-wallet flows are a labelled SIMULATOR (display only).
+    // Every decision path below uses an honest UNKNOWN flow placeholder instead.
 
     const scannerCfg = getScannerConfig();
     const snapshots = new Map();
@@ -411,7 +412,7 @@ export function runTick() {
       const snap = computeSnapshot(p.getCandles(ticker.symbol, 300));
       if (!snap) continue;
       snapshots.set(ticker.symbol, snap);
-      scans.push(buildScan({ ticker, snapshot: snap, flow: flowBySymbol.get(ticker.symbol) ?? null, config: scannerCfg }));
+      scans.push(buildScan({ ticker, snapshot: snap, config: scannerCfg }));
     }
     saveScans(scans);
 
@@ -471,6 +472,7 @@ export function runTick() {
     const analystCandidates = [];
     const NO_ANALYST = {
       status: 'none',
+      executable: false,
       effectiveConfidence: 0,
       verdict: null,
       note: null,
@@ -480,7 +482,9 @@ export function runTick() {
     for (const scan of scans) {
       const snapshot = snapshots.get(scan.symbol);
       if (!snapshot) continue;
-      const flow = flowBySymbol.get(scan.symbol) ?? null;
+      // Whale flow is UNKNOWN (the tracked-wallet ledger is simulated) - it is
+      // never passed to the strategy engine or the DeepSeek brain.
+      const flow = unknownFlow(scan.symbol);
       const hasPosition = openSymbols.has(scan.symbol);
       const openPosition = openBySymbol.get(scan.symbol) ?? null;
       const signal = evaluateSignal({ configs: strategyConfigs, snapshot, flow, regime, thresholds, hasPosition });
@@ -519,6 +523,10 @@ export function runTick() {
           // fetched off-tick. Defer one tick instead of entering blind.
           actionNote = aiGate.note;
         } else if (aiGate.status === 'veto') {
+          actionNote = aiGate.note;
+        } else if (aiGate.status === 'degraded' && !aiGate.executable) {
+          // FAIL-CLOSED: DeepSeek is the sole trade-analysis brain and it is
+          // degraded - no entry is opened on a heuristic/unverified verdict.
           actionNote = aiGate.note;
         } else if (aiGate.effectiveConfidence < thresholds.autoTradeMinConfidence) {
           actionNote = `Confidence ${aiGate.effectiveConfidence} below auto-trade minimum ${thresholds.autoTradeMinConfidence}${aiGate.status === 'confirm' ? ' (DeepSeek confirmed)' : ''}`;
@@ -660,7 +668,7 @@ export function runTick() {
       // Insight pass is now async + provider-aware: local heuristic (sync write,
       // unchanged behaviour) or DeepSeek with deterministic fallback. Fire and
       // forget so the tick loop never waits on a network call.
-      runInsightPass({ regime, scans, summary, account: freshAccount, flows, riskConfig }).catch((error) => {
+      runInsightPass({ regime, scans, summary, account: freshAccount, flows: [], riskConfig }).catch((error) => {
         logEvent({ level: 'warn', category: 'ai', message: `Insight pass failed: ${error.message}` });
       });
     }

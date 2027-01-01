@@ -71,9 +71,13 @@ export function whaleTick({ prices = {}, regime = 'CHOP', random = Math.random }
   return inserted;
 }
 
-export function getFlow(symbol) {
+// SIMULATED flow model - display only (Whales page, overview). Never a decision
+// input while no verified on-chain wallet feed exists.
+export function getSimulatedFlow(symbol) {
   const flow = flows.get(symbol);
-  if (!flow) return { symbol, netUsd: 0, buyUsd: 0, sellUsd: 0, txCount: 0, bias: 'NEUTRAL', lastTs: 0 };
+  if (!flow) {
+    return { symbol, netUsd: 0, buyUsd: 0, sellUsd: 0, txCount: 0, bias: 'NEUTRAL', lastTs: 0, simulated: true, dataSource: 'simulated', usedInDecisions: false };
+  }
   const netUsd = Math.round(flow.netUsd);
   let bias = 'NEUTRAL';
   if (netUsd >= 250_000) bias = 'ACCUMULATION';
@@ -86,11 +90,33 @@ export function getFlow(symbol) {
     txCount: Math.round(flow.txCount),
     bias,
     lastTs: flow.lastTs,
+    simulated: true,
+    dataSource: 'simulated',
+    usedInDecisions: false,
+  };
+}
+
+// Decision-grade flow: the simulated ledger above is NOT a verified feed, so
+// every decision path reads this honest UNKNOWN placeholder instead.
+export function getFlow(symbol) {
+  return {
+    symbol,
+    available: false,
+    dataSource: 'UNKNOWN',
+    bias: 'UNKNOWN',
+    netUsd: null,
+    buyUsd: null,
+    sellUsd: null,
+    txCount: null,
+    lastTs: null,
+    simulated: false,
+    usedInDecisions: true,
+    summary: 'Whale flow is UNKNOWN: the tracked-wallet ledger is simulated and no verified on-chain flow feed is connected',
   };
 }
 
 export function getAllFlows() {
-  return TOKENS.map((t) => getFlow(t.symbol)).sort((a, b) => Math.abs(b.netUsd) - Math.abs(a.netUsd));
+  return TOKENS.map((t) => getSimulatedFlow(t.symbol)).sort((a, b) => Math.abs(b.netUsd) - Math.abs(a.netUsd));
 }
 
 export function getWallets() {
@@ -155,6 +181,9 @@ export function getWhaleSummary() {
     accumulation: flows.filter((f) => f.bias === 'ACCUMULATION').slice(0, 5),
     distribution: flows.filter((f) => f.bias === 'DISTRIBUTION').slice(0, 5),
     dataSource: 'simulated',
+    simulated: true,
+    usedInDecisions: false,
+    note: 'Simulated whale activity for display only - never used in any trade decision (decision-grade flow is UNKNOWN)',
   };
 }
 

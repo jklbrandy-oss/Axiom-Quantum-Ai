@@ -108,30 +108,25 @@ export const STRATEGY_DEFINITIONS = [
   {
     id: 'whale_flow',
     name: 'Whale Flow',
-    description: 'Follows net accumulation/distribution from tracked whale wallets.',
-    enabled: true,
+    description: 'Follows net accumulation/distribution from tracked whale wallets. UNAVAILABLE: the wallet ledger is simulated and no verified on-chain flow feed is connected, so this strategy always votes neutral and is locked off.',
+    enabled: false, // locked off: no verified flow feed (see UNAVAILABLE_STRATEGY_IDS)
     weight: 0.9,
     params: { minNetFlowUsd: 250000, strongNetFlowUsd: 1500000 },
-    evaluate({ flow, params }) {
-      if (!flow) return neutral('No whale flow data');
-      const net = flow.netUsd || 0;
-      if (net >= params.minNetFlowUsd) {
-        const conf = clamp(0.4 + (net / Math.max(1, params.strongNetFlowUsd)) * 0.45);
-        return { direction: 1, confidence: conf, reason: `Whale net inflow ${formatUsd(net)} across tracked wallets` };
-      }
-      if (net <= -params.minNetFlowUsd) {
-        const conf = clamp(0.4 + (Math.abs(net) / Math.max(1, params.strongNetFlowUsd)) * 0.45);
-        return { direction: -1, confidence: conf, reason: `Whale net outflow ${formatUsd(Math.abs(net))} across tracked wallets` };
-      }
-      return neutral('Whale flow balanced');
+    evaluate() {
+      // Never vote on simulated or UNKNOWN flow. This is not a neutral 50/50
+      // proxy: the strategy abstains and is excluded from the weighted score.
+      return neutral('Whale flow UNKNOWN - no verified on-chain flow feed (strategy excluded from the vote)');
     },
   },
 ];
 
-function formatUsd(value) {
-  if (Math.abs(value) >= 1e6) return `$${(value / 1e6).toFixed(2)}M`;
-  if (Math.abs(value) >= 1e3) return `$${(value / 1e3).toFixed(0)}K`;
-  return `$${value.toFixed(0)}`;
-}
-
 export const STRATEGY_MAP = new Map(STRATEGY_DEFINITIONS.map((d) => [d.id, d]));
+
+// Strategies that cannot be enabled while their input feed is UNKNOWN. The
+// strategy engine skips them completely (they contribute no weight) and the
+// registry refuses to enable them even if a stale DB row says otherwise.
+export const UNAVAILABLE_STRATEGY_IDS = new Set(['whale_flow']);
+
+export function isStrategyUnavailable(id) {
+  return UNAVAILABLE_STRATEGY_IDS.has(id);
+}

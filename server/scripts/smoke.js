@@ -5,7 +5,7 @@
 const BASE = process.env.AXIOM_BASE_URL || `http://${process.env.HOST || '127.0.0.1'}:${process.env.PORT || 4000}`;
 
 const checks = [
-  { method: 'GET', path: '/api/health', keys: ['status', 'engine', 'intelligence', 'analyst'] },
+  { method: 'GET', path: '/api/health', keys: ['status', 'engine', 'intelligence', 'analyst', 'tradeAnalysis'] },
   { method: 'GET', path: '/api/overview', keys: ['engine', 'regime', 'account', 'scanner', 'signals', 'risk', 'intelligence', 'ai'] },
   { method: 'GET', path: '/api/scanner', keys: ['scans', 'counts', 'config'] },
   { method: 'GET', path: '/api/market', keys: ['summary', 'tickers', 'dataSource', 'marketData'] },
@@ -19,7 +19,7 @@ const checks = [
   { method: 'GET', path: '/api/backtests?limit=5', keys: ['backtests'] },
   { method: 'GET', path: '/api/settings', keys: ['settings', 'safety', 'intelligence', 'aiProviders', 'analyst'] },
   { method: 'GET', path: '/api/providers', keys: ['providers', 'aiProviders', 'intelligence'] },
-  { method: 'GET', path: '/api/ai/status', keys: ['intelligence', 'analyst', 'providers', 'selected'] },
+  { method: 'GET', path: '/api/ai/status', keys: ['intelligence', 'analyst', 'tradeAnalysis', 'providers', 'selected'] },
   { method: 'GET', path: '/api/ai/decisions?limit=5', keys: ['decisions'] },
   { method: 'GET', path: '/api/agent/manifest', keys: ['actions', 'endpoints', 'policy'] },
   { method: 'GET', path: '/api/agent/audit', keys: ['audit'] },

@@ -493,3 +493,94 @@ export function restoreSpawn({ index, listedAt, now = Date.now() } = {}) {
   list.push(listing);
   return listing;
 }
+
+// ---------------------------------------------------------------------------
+// REAL-MINT (MANUAL) LISTINGS
+// ---------------------------------------------------------------------------
+// Axiom.trade publishes no usable migration API from this host (api.axiom.trade
+// answers 425 to every path - with or without our token - and axiom.trade/pulse
+// answers 403 to non-browser clients), so the operator pastes mint addresses from
+// Axiom's "Migrated" column (see services/manualListings.js) and each mint is
+// resolved by the keyless sources the scanner already trusts: DexScreener
+// (mint -> pair: symbol, price, liquidity, volume, pairCreatedAt) and Solana RPC
+// (mint/freeze authority, supply, largest accounts).
+//
+// NOTHING about a pasted coin's launch safety is simulated. Every field a launch
+// scanner would have to read is UNKNOWN (null) and the blocking verdict comes
+// from the fail-closed on-chain risk gate (services/onChainRisk.js): FAIL ->
+// ONCHAIN_SKIP, UNKNOWN -> ONCHAIN_UNKNOWN_SKIP. riskPills is null (no simulator)
+// and socials/smart-money are UNKNOWN, exactly like the rest of the desk.
+export function unverifiedLaunch() {
+  return {
+    mintAuthorityRenounced: null, // filled from the Solana RPC mint account read
+    freezeAuthorityRenounced: null, // filled from the Solana RPC mint account read
+    sellTaxPct: null, // UNKNOWN - no launch scanner covers a pasted mint
+    buyTaxPct: null,
+    ownerCanModifyTax: null,
+    lpLocked: null, // UNKNOWN - no locker registry
+    lpBurned: null,
+    lpLockedPct: null,
+    lpOwner: null,
+    sellSimulation: null, // UNKNOWN - no dust-sell simulation
+    blacklistEnabled: null,
+    ownerCanBlacklist: null,
+    pauseEnabled: null,
+    topHolderPct: null, // the RPC largest-account read is the holder gate
+    top10HolderPct: null,
+  };
+}
+
+// Add a real-mint listing built ONLY from resolved on-chain/DEX values.
+// `pair` is a raw DEX Screener pair (see manualListings.js) - it must exist and
+// carry a positive price, otherwise nothing is added (an unresolved mint has no
+// honest price to show and must never get a generated walk).
+// Returns null on a symbol collision: the caller picks the next free symbol.
+export function upsertManualListing({ mint, symbol, name = null, listedAt, listedAtSource = 'pair', pair = null, addedAt = Date.now() } = {}) {
+  if (!mint || !symbol) return null;
+  if (!(Number(pair?.priceUsd) > 0)) return null;
+  const list = getListingCatalog();
+  const existing = list.find((l) => l.manual && l.mint === mint);
+  if (existing) return existing;
+  if (list.some((l) => l.symbol === symbol)) return null;
+  const listing = {
+    symbol,
+    name: name || symbol,
+    chain: 'solana',
+    category: 'Migrated',
+    basePrice: Number(pair.priceUsd), // real DEX price at registration (no synthetic seed)
+    volatility: TRAITS.volatility, // indicator history only: the live pair drives the price
+    drift: 0,
+    cycle: TRAITS.cycle,
+    cycleAmp: 0,
+    liquidity: Number(pair.liquidity?.usd ?? 0) || 0,
+    marketCap: Number(pair.marketCap ?? pair.fdv ?? 0) || null,
+    baseVolume: Number(pair.volume?.h24 ?? 0) || 0,
+    mint,
+    simulated: false, // real on-chain mint (services/dexScreenerProvider realMint())
+    manual: true,
+    source: 'manual',
+    launchMetadata: 'unverified', // honeypot reports UNKNOWN instead of a clean launch
+    deployer: null,
+    listedAt,
+    listedAtSource, // 'pair' = pairCreatedAt (migration time) | 'added' = paste time
+    addedAt,
+    launch: unverifiedLaunch(),
+    riskPills: null, // no simulator: the on-chain risk gate is the verdict
+    socials: null, // UNKNOWN (no verified feed)
+    smartMoneyBias: 'neutral', // UNKNOWN, carries no weight
+    spawned: false,
+    pairAddress: pair.pairAddress ?? null,
+    dexId: pair.dexId ?? null,
+  };
+  list.push(listing);
+  return listing;
+}
+
+// Drop a pasted listing from the catalog (explicit operator removal).
+export function removeManualListing(mint) {
+  const list = getListingCatalog();
+  const idx = list.findIndex((l) => l.manual && l.mint === mint);
+  if (idx < 0) return null;
+  const [gone] = list.splice(idx, 1);
+  return gone;
+}

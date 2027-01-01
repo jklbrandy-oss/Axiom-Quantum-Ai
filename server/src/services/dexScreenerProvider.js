@@ -145,6 +145,9 @@ export function normalizePair(pair, ts = Date.now()) {
     low24h: Math.min(price, ref),
     pairAddress: pair.pairAddress ?? null,
     dexId: pair.dexId ?? null,
+    // Pool creation time (ms). For a migrated pump.fun coin this is the migration
+    // timestamp, so a pasted listing's ~4h clock starts at the real migration.
+    pairCreatedAt: Number(pair.pairCreatedAt) || null,
     quoteSymbol: pair.quoteToken?.symbol ?? null,
     mint: pair.baseToken?.address ?? null,
     pairName: pair.baseToken?.symbol ? `${pair.baseToken.symbol}/${pair.quoteToken?.symbol ?? '?'}` : null,
@@ -251,10 +254,70 @@ export class DexScreenerProvider extends SimulatedMarketProvider {
   registerListing(listing, options) {
     const ticker = super.registerListing(listing, options);
     if (ticker) {
+      // The base class hard-codes simulated:true on a registered listing token. A
+      // pasted (manual) listing carries a REAL on-chain mint, so the flag is
+      // restored here: realMint() keys off it, and without it neither the mint ->
+      // pair resolution nor the Axiom price fallback would ever see the coin.
+      const entry = this.listingSeries.get(listing?.symbol);
+      if (entry && listing?.simulated === false) {
+        entry.token.simulated = false;
+        entry.token.mint = listing.mint;
+      }
       this.pinLivePrices();
       this.maybeRefresh({ force: true }); // pick the new listing up right away
     }
     return ticker;
+  }
+
+  // Pin an already-resolved DEX pair to a listing symbol (pasted mint resolved by
+  // address: the pair is in hand, so there is no reason to wait for a poll) and
+  // make it live immediately.
+  applyListingPair(symbol, pair) {
+    if (!symbol || !pair?.pairAddress) return false;
+    if (!this.listingSeries.has(symbol)) return false;
+    this.listingPairs.set(symbol, pair.pairAddress);
+    this.searchAttempts.delete(symbol); // resolved by mint: no symbol search needed
+    this.applyLive(symbol, normalizePair(pair, Date.now()));
+    return true;
+  }
+
+  // Resolve real mints to their best Solana pair: mint -> pair, batched, with a
+  // single-mint re-ask for anything a shared answer starved (same 30-pair batch
+  // cap as the scanner universe). Returns Map(mint -> raw pair). Never throws: an
+  // unreachable API yields an empty map so the caller can leave a pasted coin
+  // UNRESOLVED instead of inventing data for it.
+  async resolveListingMints(mints = []) {
+    const out = new Map();
+    const wanted = [...new Set((Array.isArray(mints) ? mints : []).map((m) => String(m ?? '')).filter(Boolean))];
+    if (!wanted.length) return out;
+    const ask = async (url) => {
+      try {
+        this.status.requests += 1;
+        const json = await this.fetchJson(url);
+        return Array.isArray(json?.pairs) ? json.pairs : null;
+      } catch (error) {
+        this.status.failures += 1;
+        this.status.lastError = String(error?.message || error).slice(0, 200);
+        return null;
+      }
+    };
+    const starved = [];
+    for (const batch of chunk(wanted, UNIVERSE_BATCH_SIZE)) {
+      const pairs = await ask(`${this.baseUrl}/latest/dex/tokens/${batch.join(',')}`);
+      if (!pairs) continue; // request failed -> stays unresolved (no fake data)
+      for (const mint of batch) {
+        const best = pickBestPair(pairs, { mint });
+        if (best) out.set(mint, best);
+        else starved.push(mint);
+      }
+    }
+    for (const mint of starved.slice(0, MAX_UNIVERSE_MINT_RETRIES)) {
+      const pairs = await ask(`${this.baseUrl}/latest/dex/tokens/${mint}`);
+      if (!pairs) continue;
+      const best = pickBestPair(pairs, { mint });
+      if (best) out.set(mint, best);
+    }
+    return out;
   }
 
   // Sync like the simulated provider: advances the local bar series, re-pins
@@ -411,12 +474,25 @@ export class DexScreenerProvider extends SimulatedMarketProvider {
           }
         }
       }
-      // 3. Unresolved new listings: exact-symbol search with retry backoff.
+      // 3. Unresolved new listings: mint -> pair for a REAL mint (pasted/migrated
+      //    coin), exact-symbol search for the simulated SIM catalog, both with a
+      //    retry backoff. A real mint is resolved by address because a ticker
+      //    search can match a DIFFERENT token with the same symbol.
       const unresolved = [...this.listingSeries.keys()].filter(
         (symbol) => !this.listingPairs.has(symbol) && now - (this.searchAttempts.get(symbol) ?? 0) >= SEARCH_RETRY_MS
       );
       for (const symbol of unresolved.slice(0, MAX_SEARCHES_PER_CYCLE)) {
         this.searchAttempts.set(symbol, now);
+        const token = this.listingSeries.get(symbol)?.token;
+        if (realMint(token)) {
+          const json = await request(`${this.baseUrl}/latest/dex/tokens/${token.mint}`);
+          const best = pickBestPair(Array.isArray(json?.pairs) ? json.pairs : [], { mint: token.mint });
+          if (best?.pairAddress && Number(best.liquidity?.usd ?? 0) >= MIN_LISTING_LIQUIDITY_USD) {
+            this.listingPairs.set(symbol, best.pairAddress);
+            this.applyLive(symbol, normalizePair(best, now));
+          }
+          continue;
+        }
         const json = await request(`${this.baseUrl}/latest/dex/search?q=${encodeURIComponent(symbol)}`);
         const best = pickBestPair(Array.isArray(json?.pairs) ? json.pairs : [], { symbol });
         if (best?.pairAddress && Number(best.liquidity?.usd ?? 0) >= MIN_LISTING_LIQUIDITY_USD) {
@@ -560,11 +636,17 @@ export class DexScreenerProvider extends SimulatedMarketProvider {
   getListingTicker(symbol) {
     const base = super.getListingTicker(symbol);
     if (!base) return null;
+    // On-chain enrichment (additive, same shape as tickerFor): a pasted migrated
+    // coin has no launch scanner, so the RPC mint-account read is the ONLY real
+    // source for mint/freeze authority - the honeypot rules read it from here.
+    const onChain = this.rpc?.getMint(symbol) ?? null;
     const live = this.live.get(symbol);
-    if (!live) return base;
+    const chain = onChain ? { onChain: onChainSummary(onChain, live?.price ?? base.price) } : {};
+    if (!live) return { ...base, ...chain };
     const anchor = live.sincePrice > 0 ? live.sincePrice : live.price;
     return {
       ...base,
+      ...chain,
       listingPrice: anchor,
       changeSinceListingPct: anchor > 0 ? (live.price / anchor - 1) * 100 : 0,
       sincePriceAt: live.firstSeenAt ?? null,

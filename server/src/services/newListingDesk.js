@@ -54,6 +54,7 @@ import {
 } from './settings.js';
 import { canOpenPosition, tpLadder } from './riskManager.js';
 import { cachedOnChainRisk, primeOnChainRisk, onChainRules, resetOnChainRiskForTests } from './onChainRisk.js';
+import { restoreManualListings, primeManualListing, removeManualListingByMint } from './manualListings.js';
 import * as paper from './paperTrading.js';
 import { feedGate, noteFeedGateShadow } from './feedQuality.js';
 
@@ -69,6 +70,7 @@ const state = {
   lastSpawnAt: 0,
   spawnCount: 0,
   restoredListings: 0, // listings whose listedAt was restored from the settings store after a restart
+  restoredManual: 0, // pasted migrated coins restored from settings key `manualListings`
   busy: false,
   entryCount: 0,
   exitCount: 0,
@@ -196,6 +198,26 @@ export function riskPillSummary(listing) {
   return { max, worstKey, pills };
 }
 
+// A pasted (migrated, real-mint) listing has no launch scanner behind it. Its two
+// hard authority rules are still REAL: they come from the Solana RPC mint-account
+// read (ticker.onChain), so they are filled in before the honeypot runs. Anything
+// the chain cannot answer stays null -> UNKNOWN in the report, and the fail-closed
+// on-chain risk gate decides (FAIL -> ONCHAIN_SKIP, UNKNOWN -> ONCHAIN_UNKNOWN_SKIP).
+// Simulated listings are returned untouched (byte-for-byte unchanged behaviour).
+function listingForHoneypot(listing, ticker) {
+  if (listing?.launchMetadata !== 'unverified') return listing;
+  const chain = ticker?.onChain ?? null;
+  if (!chain) return listing;
+  return {
+    ...listing,
+    launch: {
+      ...(listing.launch ?? {}),
+      mintAuthorityRenounced: chain.mintAuthorityRenounced === true,
+      freezeAuthorityRenounced: chain.freezeAuthorityRenounced === true,
+    },
+  };
+}
+
 // Register seeded listings with the market provider and seed smart-money flow.
 export function bootstrapDesk(provider) {
   if (!provider) return state;
@@ -205,12 +227,21 @@ export function bootstrapDesk(provider) {
   if (!state.bootstrapped) {
     const restored = restoreStoredListings(bootNow);
     state.restoredListings = restored;
+    // Pasted migrated coins come back from settings key `manualListings` (their
+    // stored pair snapshot is re-pinned by primeManualListing below, the next DEX
+    // poll refreshes it). Nothing is refetched on boot.
+    state.restoredManual = restoreManualListings({ now: bootNow });
     // Persist on every boot: the first boot under a fresh catalog records the
     // seed ages, so a restart before the first spawn cannot reset the ~4h clock.
     persistListings();
   }
   const catalog = getListingCatalog();
-  for (const listing of catalog) provider.registerListing(listing);
+  for (const listing of catalog) {
+    provider.registerListing(listing);
+    // RPC read of the mint + pin the stored pair, so a pasted coin is live and
+    // gate-ready as soon as the server is up.
+    if (listing.manual) primeManualListing({ listing, provider });
+  }
   const prices = provider.getPrices();
   if (!isSmartMoneySeeded()) seedSmartMoneyHistory({ listings: catalog, prices, now: bootNow });
   if (!state.bootstrapped) {
@@ -221,8 +252,8 @@ export function bootstrapDesk(provider) {
     logEvent({
       level: 'info',
       category: 'desk',
-      message: `New-listing desk bootstrapped: ${catalog.length} listings registered (${state.restoredListings} ages restored) - ${band.label} entry band, honeypot + risk-pill + smart-money + social + DeepSeek layers active (paper only)`,
-      meta: { listings: catalog.length, restored: state.restoredListings, entryBand: band.label, paperOnly: true, dataSource: provider.dataSource ?? 'simulated' },
+      message: `New-listing desk bootstrapped: ${catalog.length} listings registered (${state.restoredListings} ages restored${state.restoredManual ? `, ${state.restoredManual} pasted migrated coins` : ''}) - ${band.label} entry band, honeypot + risk-pill + smart-money + social + DeepSeek layers active (paper only)`,
+      meta: { listings: catalog.length, restored: state.restoredListings, pastedMigrated: state.restoredManual, entryBand: band.label, paperOnly: true, dataSource: provider.dataSource ?? 'simulated' },
     });
   }
   return state;
@@ -238,8 +269,10 @@ function maybeSpawnListing({ provider, deskCfg, now }) {
   const catalog = getListingCatalog();
   const band = entryBand(deskCfg);
   const trackMs = (band.maxMinutes + band.retainMinutes) * 60_000;
-  const active = catalog.filter((l) => now - l.listedAt <= trackMs).length;
-  if (active >= deskCfg.maxTrackedListings) {
+  // Pasted migrated coins are operator-declared and must not throttle the
+  // simulated launch cadence (nor be pruned while anything simulated can go).
+  const activeSimulated = catalog.filter((l) => !l.manual && now - l.listedAt <= trackMs).length;
+  if (activeSimulated >= deskCfg.maxTrackedListings) {
     state.lastSpawnAt = now;
     return null;
   }
@@ -248,9 +281,23 @@ function maybeSpawnListing({ provider, deskCfg, now }) {
     const expired = catalog
       .filter((l) => l.spawned && now - l.listedAt > trackMs)
       .sort((a, b) => a.listedAt - b.listedAt);
+    // Pasted coins are only trimmed AFTER every expired simulated listing, and
+    // their stored entry goes too (otherwise they would return on the next boot).
+    const expiredManual = catalog
+      .filter((l) => l.manual && now - l.listedAt > trackMs)
+      .sort((a, b) => a.listedAt - b.listedAt);
+    expired.push(...expiredManual);
     let pruned = false;
     while (catalog.length >= MAX_CATALOG && expired.length) {
       const victim = expired.shift();
+      if (victim.manual) {
+        removeManualListingByMint({ mint: victim.mint, provider });
+        pruned = true;
+        state.aiCache.delete(victim.symbol);
+        state.pending.delete(victim.symbol);
+        state.lastStatus.delete(victim.symbol);
+        continue;
+      }
       const idx = catalog.indexOf(victim);
       if (idx >= 0) catalog.splice(idx, 1);
       pruned = true;
@@ -300,12 +347,14 @@ export function evaluateListing({ listing, provider, configs, now = Date.now(), 
   const ageState = ageBandState(ageMinutes, configs.desk);
   const band = ageState.band;
   const inWindow = ageState.inBand; // inside the ~4h entry band (3h55m-4h05m default)
-  const honeypot = evaluateHoneypot({ listing, filters: configs.honeypot, now });
+  // The ticker is read first: a pasted real-mint listing takes its mint/freeze
+  // authority from the Solana RPC readout (ticker.onChain) before the honeypot runs.
+  const ticker = provider.getListingTicker(listing.symbol);
+  const honeypot = evaluateHoneypot({ listing: listingForHoneypot(listing, ticker), filters: configs.honeypot, now });
   const social = evaluateSocial({ listing, config: configs.social, now });
   const smartMoney = getSmartMoneySignal(listing.symbol);
   const pill = riskPillSummary(listing);
   const riskPillSkip = pill.max > Number(configs.desk.maxRiskPill);
-  const ticker = provider.getListingTicker(listing.symbol);
   const price = ticker?.price ?? prices?.[listing.symbol] ?? listing.basePrice;
   const changeSinceListingPct = ticker?.changeSinceListingPct ?? 0;
   const change1hPct = ticker?.change1h ?? 0;
@@ -891,12 +940,16 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     const ageMinutes = Math.max(0, (now - listing.listedAt) / 60_000);
     const ageState = ageBandState(ageMinutes, configs.desk);
     const inWindow = ageState.inBand;
-    const honeypot = evaluateHoneypot({ listing, filters: configs.honeypot, now });
+    // Ticker first: a pasted real-mint listing takes its mint/freeze authority from
+    // the Solana RPC readout (ticker.onChain) before the honeypot runs - mirror of
+    // evaluateListing above.
+    const ticker = provider?.getListingTicker ? provider.getListingTicker(listing.symbol) : null;
+    const honeypot = evaluateHoneypot({ listing: listingForHoneypot(listing, ticker), filters: configs.honeypot, now });
     const social = evaluateSocial({ listing, config: configs.social, now });
     const smartMoney = getSmartMoneySignal(listing.symbol);
     const pill = riskPillSummary(listing);
+    const pillKnown = listing.riskPills != null; // false for pasted migrated coins
     const riskPillSkip = pill.max > Number(configs.desk.maxRiskPill);
-    const ticker = provider?.getListingTicker ? provider.getListingTicker(listing.symbol) : null;
     const price = ticker?.price ?? prices[listing.symbol] ?? listing.basePrice;
     const live = ticker?.live === true; // in the live market feed (liveSymbols)
     const onChain = cachedOnChainRisk(ticker, { symbol: listing.symbol, now });
@@ -984,9 +1037,13 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       nonLiveFeed: !live,
       pairAddress: ticker?.pairAddress ?? null,
       dexId: ticker?.dexId ?? null,
-      riskPills: pill.pills,
-      riskPill: pill.max,
-      riskPillKey: pill.worstKey,
+      // Pasted migrated coins carry NO simulated pills (riskPills: null): report the
+      // pill as UNKNOWN instead of a 0% "none" that would read like a clean score.
+      riskPills: pillKnown ? pill.pills : null,
+      riskPill: pillKnown ? pill.max : null,
+      riskPillKey: pillKnown ? pill.worstKey : 'UNKNOWN',
+      riskPillKnown: pillKnown,
+      manual: Boolean(listing.manual),
       smartMoneyBias: listing.smartMoneyBias || 'neutral',
       status,
       reason,
@@ -998,6 +1055,11 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
         checks: honeypot.checks,
         passedCount: honeypot.passedCount,
         ruleCount: honeypot.ruleCount,
+        // Pasted migrated coins have no launch scanner: unmeasurable rules are
+        // UNKNOWN (partial), and `passedCount` only counts verified passes.
+        partial: Boolean(honeypot.partial),
+        verifiedCount: honeypot.verifiedCount ?? null,
+        unverified: honeypot.unverified ?? [],
         youngListing: honeypot.youngListing,
         summary: honeypot.summary,
       },
@@ -1285,8 +1347,22 @@ export async function reviewListingNow(symbol, { provider = null, now = Date.now
     entryWindow: ev.entryWindow,
     ageMinutes: ev.ageMinutes,
     price: ev.price,
-    honeypot: { passed: ev.honeypot.passed, blockers: ev.honeypot.blockers, passedCount: ev.honeypot.passedCount, ruleCount: ev.honeypot.ruleCount, summary: ev.honeypot.summary },
-    riskPill: { max: ev.pill.max, key: ev.pill.worstKey, skip: ev.riskPillSkip },
+    honeypot: {
+      passed: ev.honeypot.passed,
+      blockers: ev.honeypot.blockers,
+      passedCount: ev.honeypot.passedCount,
+      ruleCount: ev.honeypot.ruleCount,
+      partial: Boolean(ev.honeypot.partial),
+      verifiedCount: ev.honeypot.verifiedCount ?? null,
+      unverified: ev.honeypot.unverified ?? [],
+      summary: ev.honeypot.summary,
+    },
+    riskPill: {
+      max: ev.pill.max,
+      key: ev.pill.worstKey,
+      skip: ev.riskPillSkip,
+      known: ev.listing?.riskPills != null, // false for pasted migrated coins (no pill model)
+    },
     onChain: {
       state: ev.onChain.state,
       blocking: Boolean(ev.onChain.blocking),

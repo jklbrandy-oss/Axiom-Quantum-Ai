@@ -184,6 +184,7 @@ export class SolanaRpcReader {
     this.autoRefresh = autoRefresh !== false;
     this.accounts = new Map(); // symbol -> { supply, decimals, mintAuthority, freezeAuthority, slot, syncedAt }
     this.refreshing = false;
+    this.pendingForce = false; // a forced read asked for while a cycle was in flight
     this.lastAttemptAt = 0;
     this.nextAttemptAt = 0;
     this.failures = 0;
@@ -217,7 +218,14 @@ export class SolanaRpcReader {
   }
 
   maybeRefresh({ force = false } = {}) {
-    if (!this.autoRefresh || this.refreshing || !this.url) return false;
+    if (!this.autoRefresh || !this.url) return false;
+    if (this.refreshing) {
+      // A forced read (a freshly pasted mint, addMint) that lands while a cycle is
+      // already in flight is QUEUED, not dropped: otherwise the new mint would wait
+      // for the next poll (up to refreshMs) before its mint account is read.
+      if (force) this.pendingForce = true;
+      return false;
+    }
     const now = Date.now();
     if (!force && now < this.nextAttemptAt) return false;
     if (!force && now - this.lastAttemptAt < this.refreshMs) return false;
@@ -352,7 +360,37 @@ export class SolanaRpcReader {
     } finally {
       this.refreshing = false;
     }
+    if (this.pendingForce) {
+      // A forced read arrived mid-cycle (new mint registered): run it now.
+      this.pendingForce = false;
+      this.maybeRefresh({ force: true });
+    }
     return this.getStatus();
+  }
+
+  // Register one extra mint (a pasted / manual listing) so its mint account is
+  // read on the next cycle. Keyed by the listing symbol, exactly like the scanner
+  // universe. Returns true when the mint map actually changed.
+  addMint(symbol, mint) {
+    if (!symbol || !mint) return false;
+    if (this.mintMap[symbol] === mint) return false;
+    this.mintMap[symbol] = mint;
+    this.status.mintTotal = Object.keys(this.mintMap).length;
+    this.nextAttemptAt = 0; // read it on the next tick
+    return true;
+  }
+
+  // Drop a mint from the read set (manual listing removed).
+  removeMint(symbol) {
+    if (!symbol || !(symbol in this.mintMap)) return false;
+    delete this.mintMap[symbol];
+    this.accounts.delete(symbol);
+    const total = Object.keys(this.mintMap).length;
+    this.status.mintTotal = total;
+    // Keep the status counter honest until the next cycle: resolved can never be
+    // larger than the number of mints actually being read.
+    this.status.mintResolved = Math.min(Number(this.status.mintResolved) || 0, total);
+    return true;
   }
 
   getMint(symbol) {

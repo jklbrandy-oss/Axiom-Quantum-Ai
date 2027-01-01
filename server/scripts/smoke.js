@@ -24,6 +24,7 @@ const checks = [
   { method: 'GET', path: '/api/agent/manifest', keys: ['actions', 'endpoints', 'policy'] },
   { method: 'GET', path: '/api/agent/audit', keys: ['audit'] },
   { method: 'GET', path: '/api/new-listings', keys: ['listings', 'stats', 'window', 'rules', 'rules.onChain', 'stats.onChainSkips', 'stats.onChainUnknownSkips', 'smartMoney', 'social', 'approvals', 'pending', 'decisions', 'positions', 'safety'] },
+  { method: 'GET', path: '/api/new-listings/manual', keys: ['count', 'max', 'minLiquidityUsd', 'listings'] },
   { method: 'GET', path: '/api/smart-money', keys: ['board', 'cohort', 'config', 'rules'] },
   { method: 'GET', path: '/api/social', keys: ['board', 'config', 'rules'] },
   { method: 'GET', path: '/api/approvals?limit=5', keys: ['approvals', 'stats', 'ai', 'safety'] },
@@ -82,6 +83,54 @@ async function scannerPersistenceCheck({ attempts = 6, waitMs = 1000 } = {}) {
   return false;
 }
 
+// Pasted migrated-coin endpoint (POST /api/new-listings/manual). Junk input must be
+// REJECTED and nothing may be invented for it (no listing, no price). With
+// AXIOM_SMOKE_PASTE_MINT set, the real mint is POSTed too and must resolve to a
+// live DexScreener pair (added) or come back as an unresolved entry with a reason
+// - never as a simulated listing.
+async function manualPasteCheck() {
+  const post = async (text) => {
+    const res = await fetch(`${BASE}/api/new-listings/manual`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  try {
+    const junk = await post('hello world, definitely not a mint address');
+    const rejected = Array.isArray(junk.body?.rejected) ? junk.body.rejected.length : 0;
+    const added = Array.isArray(junk.body?.added) ? junk.body.added.length : 0;
+    if (junk.status !== 200 || added !== 0 || rejected < 1) {
+      console.log(`FAIL PASTE junk mint list -> ${junk.status} added=${added} rejected=${rejected} (expected added=0, rejected>=1)`);
+      return false;
+    }
+    console.log(`PASS PASTE junk mint list -> rejected=${rejected}, added=0 (nothing invented)`);
+  } catch (error) {
+    console.log(`FAIL PASTE junk mint list -> ${error.message}`);
+    return false;
+  }
+  const mint = String(process.env.AXIOM_SMOKE_PASTE_MINT || '').trim();
+  if (!mint) return true;
+  try {
+    const out = await post(mint);
+    const added = Array.isArray(out.body?.added) ? out.body.added : [];
+    const unresolved = Array.isArray(out.body?.unresolved) ? out.body.unresolved : [];
+    const dupes = Array.isArray(out.body?.duplicates) ? out.body.duplicates : [];
+    const seen = [...added, ...unresolved, ...dupes].some((r) => String(r.mint ?? r ?? '') === mint);
+    const honest = added.every((a) => a.simulated === false && a.live === true && Boolean(a.pairAddress));
+    const ok = out.status === 200 && seen && honest;
+    console.log(
+      `${ok ? 'PASS' : 'FAIL'} PASTE real mint ${mint.slice(0, 6)}... -> added=${added.length} unresolved=${unresolved.length} duplicates=${dupes.length}` +
+        (unresolved[0]?.reason ? ` (${unresolved[0].reason})` : '')
+    );
+    return ok;
+  } catch (error) {
+    console.log(`FAIL PASTE real mint -> ${error.message}`);
+    return false;
+  }
+}
+
 async function run() {
   let failed = 0;
   const all = [...checks];
@@ -112,6 +161,7 @@ async function run() {
     }
   }
   if (!(await scannerPersistenceCheck())) failed += 1;
+  if (!(await manualPasteCheck())) failed += 1;
   console.log(failed === 0 ? '\nAll API smoke checks passed.' : `\n${failed} smoke check(s) failed.`);
   process.exit(failed === 0 ? 0 : 1);
 }

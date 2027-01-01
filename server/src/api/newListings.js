@@ -10,6 +10,7 @@ import { getSmartMoneyBoard, getSmartMoneyCohortSummary } from '../services/smar
 import { getSocialBoard, scanSocialAlerts } from '../services/socialMonitor.js';
 import { listApprovals, getApprovalStats, getDeepSeekStatus } from '../services/deepSeek.js';
 import { getHoneypotConfig } from '../services/settings.js';
+import { addManualListings, manualListingState, removeManualListingByMint } from '../services/manualListings.js';
 import { logEvent } from '../core/activity.js';
 import { eventBus } from '../core/eventBus.js';
 import { wrap, int, httpError } from './helpers.js';
@@ -20,6 +21,44 @@ router.get(
   '/new-listings',
   wrap((req, res) => {
     res.json(getDeskState({ provider: getProvider() }));
+  })
+);
+
+// ---------------------------------------------------------------------------
+// Migrated coins pasted from Axiom.trade's "Migrated" column
+// ---------------------------------------------------------------------------
+// Axiom.trade exposes no usable migration API from this host (api.axiom.trade:
+// HTTP 425 on every path, with or without our token; axiom.trade/pulse: 403 for
+// non-browser clients), so the operator pastes the mint addresses and AXIOM
+// resolves each one with DexScreener (mint -> pair) + Solana RPC. Nothing is
+// simulated and there is NO approval step: the on-chain risk gate (FAIL / UNKNOWN
+// = skip) and the DeepSeek review decide, exactly like every other listing.
+// Registered BEFORE /new-listings/:symbol so "manual" is not read as a ticker.
+router.get(
+  '/new-listings/manual',
+  wrap((req, res) => {
+    res.json(manualListingState());
+  })
+);
+
+router.post(
+  '/new-listings/manual',
+  wrap(async (req, res) => {
+    const raw = req.body?.text ?? req.body?.mints ?? '';
+    const text = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.join('\n') : '';
+    if (!text.trim()) throw httpError(400, 'Paste at least one Solana mint address as { "text": "..." }', 'EMPTY_MINT_LIST');
+    if (text.length > 20_000) throw httpError(400, 'Mint list too large (max 20,000 characters)', 'MINT_LIST_TOO_LARGE');
+    const out = await addManualListings({ text, provider: getProvider() });
+    res.json({ ...out, ts: Date.now(), paperOnly: true });
+  })
+);
+
+router.delete(
+  '/new-listings/manual/:mint',
+  wrap((req, res) => {
+    const out = removeManualListingByMint({ mint: String(req.params.mint || ''), provider: getProvider() });
+    if (!out) throw httpError(404, `Unknown pasted mint "${req.params.mint}"`, 'UNKNOWN_MANUAL_MINT');
+    res.json({ ...out, ts: Date.now() });
   })
 );
 

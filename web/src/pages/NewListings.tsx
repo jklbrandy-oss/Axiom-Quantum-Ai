@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiGet, apiPost } from '../lib/api';
+import { apiGet, apiPost, apiSend } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { useStream } from '../lib/stream';
 import { cx, fmtCompact, fmtNum, fmtPct, fmtPrice, signClass, timeAgo } from '../lib/format';
@@ -34,11 +34,14 @@ const statusLabel = (status: string) => String(status || '').replace(/_/g, ' ');
 
 export default function NewListingsPage() {
   const { data, error, refresh } = useApi<any>('/new-listings', 5000);
+  const { data: manualData, refresh: refreshManual } = useApi<any>('/new-listings/manual', 15000);
   const { pulse } = useStream();
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<any | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pasteText, setPasteText] = useState('');
+  const [pasteResult, setPasteResult] = useState<any | null>(null);
 
   useEffect(() => {
     if (pulse > 0) refresh();
@@ -80,7 +83,44 @@ export default function NewListingsPage() {
     [refresh]
   );
 
+  // Paste migrated mints (Axiom.trade's "Migrated" column). The server resolves
+  // each mint with DexScreener (mint -> pair) + Solana RPC and reports exactly
+  // what it added, what stayed unresolved (with a reason) and what it rejected.
+  const addMints = useCallback(async () => {
+    setBusy('paste');
+    setActionError(null);
+    try {
+      const out = await apiPost<any>('/new-listings/manual', { text: pasteText });
+      setPasteResult(out);
+      if ((out.added ?? []).length) setPasteText('');
+      refresh();
+      refreshManual();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Mint list request failed');
+    } finally {
+      setBusy(null);
+    }
+  }, [pasteText, refresh, refreshManual]);
+
+  const removeMint = useCallback(
+    async (mint: string) => {
+      setBusy(mint);
+      setActionError(null);
+      try {
+        await apiSend('DELETE', `/new-listings/manual/${mint}`);
+        refresh();
+        refreshManual();
+      } catch (e) {
+        setActionError(e instanceof Error ? e.message : 'Could not remove the mint');
+      } finally {
+        setBusy(null);
+      }
+    },
+    [refresh, refreshManual]
+  );
+
   const listings: any[] = data?.listings ?? [];
+  const manual = manualData ?? {};
   const stats = data?.stats ?? {};
   const windowInfo = data?.window ?? {};
   const entryBand = windowInfo.entry ?? { label: '3h55m-4h05m', minMinutes: 235, maxMinutes: 245 };
@@ -163,6 +203,104 @@ export default function NewListingsPage() {
         />
       </div>
       <Panel
+        title="Axiom.trade Migrated - paste mint addresses"
+        actions={
+          <>
+            <Badge tone="cyan">mint → DexScreener pair</Badge>
+            <Badge tone="green">automatic gate</Badge>
+            <Badge tone="muted">
+              {manual.count ?? 0}/{manual.max ?? 40} pasted
+            </Badge>
+          </>
+        }
+      >
+        <div className="dim small" style={{ maxWidth: 980 }}>
+          Axiom.trade has no usable migration API from this host (api.axiom.trade answers HTTP 425 on every path, axiom.trade/pulse 403
+          to non-browser clients), so the mints you paste from its <strong>Migrated</strong> column are resolved by DexScreener
+          (mint → pair) + Solana RPC. Nothing is simulated: price, liquidity, volume and the listing age (pool creation = migration time,
+          feeding the same 4h band) are real; sell tax, LP lock, blacklist and holder counts stay <strong>UNKNOWN</strong>. Entry is
+          decided automatically by the on-chain risk gate (FAIL or UNKNOWN = skip) and the DeepSeek review - exactly like every other
+          listing, with no approval step.
+        </div>
+        <textarea
+          className="input"
+          rows={4}
+          value={pasteText}
+          onChange={(e) => setPasteText(e.target.value)}
+          placeholder="Paste Solana mint addresses - one per line, a whole table column, or comma separated (up to 25 per paste)"
+          style={{ width: '100%', fontFamily: 'monospace', marginTop: 8 }}
+        />
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 8 }}>
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy === 'paste' || !pasteText.trim()} onClick={() => void addMints()}>
+            {busy === 'paste' ? 'Resolving...' : 'Add migrated coins'}
+          </button>
+          <span className="dim small">
+            min pool liquidity ${fmtCompact(manual.minLiquidityUsd ?? 1000)} · nothing is added without a real, liquid Solana pair
+          </span>
+        </div>
+        {pasteResult ? (
+          <div className="small" style={{ marginTop: 8 }}>
+            <div>
+              <Badge tone="green">added {pasteResult.added?.length ?? 0}</Badge>{' '}
+              <Badge tone="amber">unresolved {pasteResult.unresolved?.length ?? 0}</Badge>{' '}
+              <Badge tone="muted">duplicates {pasteResult.duplicates?.length ?? 0}</Badge>{' '}
+              <Badge tone="muted">rejected {pasteResult.rejected?.length ?? 0}</Badge>
+            </div>
+            {(pasteResult.added ?? []).map((a: any) => (
+              <div key={a.mint} className="mono dim small">
+                + {a.symbol} · {a.name} · {a.dexId ?? '?'} · ${fmtCompact(a.liquidityUsd ?? 0)} liq · migrated {fmtNum(a.ageMinutes ?? 0, 0)}m
+                ago · {String(a.mint).slice(0, 6)}…{String(a.mint).slice(-4)}
+              </div>
+            ))}
+            {(pasteResult.unresolved ?? []).map((u: any) => (
+              <div key={u.mint} className="mono dim small">
+                ! {String(u.mint).slice(0, 6)}…{String(u.mint).slice(-4)} - {u.reason}
+              </div>
+            ))}
+            {(pasteResult.rejected ?? []).map((r: any, i: number) => (
+              <div key={`${r.value}-${i}`} className="mono dim small">
+                × {String(r.value ?? '').slice(0, 24)} - {r.reason}
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {(manual.listings ?? []).length ? (
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Pasted coin</th>
+                  <th>Mint</th>
+                  <th>Venue</th>
+                  <th className="right">Age (migration)</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {(manual.listings ?? []).map((m: any) => (
+                  <tr key={m.mint}>
+                    <td>
+                      <div className="sym">{m.symbol}</div>
+                      <div className="dim small">{m.name}</div>
+                    </td>
+                    <td className="mono small" title={m.mint}>
+                      {String(m.mint).slice(0, 6)}…{String(m.mint).slice(-4)}
+                    </td>
+                    <td className="small">{m.dexId ?? 'n/a'}</td>
+                    <td className="right mono small">{fmtNum(m.ageMinutes ?? 0, 0)}m</td>
+                    <td className="right">
+                      <button type="button" className="btn btn-ghost btn-sm" disabled={busy === m.mint} onClick={() => void removeMint(m.mint)}>
+                        remove
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+      </Panel>
+      <Panel
         title={`New Listings - 4h Entry Band (${entryBand.label})`}
         actions={
           <>
@@ -219,7 +357,7 @@ export default function NewListingsPage() {
                       <td>
                         <div className="sym">
                           {row.symbol}
-                          {row.spawned ? <small>new</small> : null}
+                          {row.spawned ? <small>new</small> : row.manual ? <small title="pasted migrated mint (real on-chain coin)">pasted</small> : null}
                         </div>
                         <div className="dim small">
                           {row.name} · {row.category}
@@ -244,9 +382,18 @@ export default function NewListingsPage() {
                       </td>
                       <td>
                         {hp.passed ? (
-                          <Badge tone="green">
-                            {hp.passedCount}/{hp.ruleCount} pass
-                          </Badge>
+                          hp.partial ? (
+                            // Pasted real-mint listing: no launch scanner covers it, so
+                            // rules that cannot be measured are UNKNOWN (never "pass").
+                            // The on-chain risk gate column decides.
+                            <Badge tone="amber">
+                              {hp.verifiedCount}/{hp.ruleCount} verified · {hp.unverified?.length ?? 0} UNKNOWN
+                            </Badge>
+                          ) : (
+                            <Badge tone="green">
+                              {hp.passedCount}/{hp.ruleCount} pass
+                            </Badge>
+                          )
                         ) : (
                           <>
                             <Badge tone="red">HARD SKIP</Badge>
@@ -257,7 +404,15 @@ export default function NewListingsPage() {
                         )}
                       </td>
                       <td className={cx('right mono', pillOver ? 'neg' : '')}>
-                        {fmtNum(row.riskPill ?? 0, 0)}%<div className="dim small">{row.riskPillKey}</div>
+                        {row.riskPill == null ? (
+                          <>
+                            n/a<div className="dim small">UNKNOWN (no pill model)</div>
+                          </>
+                        ) : (
+                          <>
+                            {fmtNum(row.riskPill, 0)}%<div className="dim small">{row.riskPillKey}</div>
+                          </>
+                        )}
                       </td>
                       <td>
                         <Badge tone={ONCHAIN_TONE[oc.state] ?? 'muted'}>{statusLabel(oc.state ?? 'UNKNOWN')}</Badge>

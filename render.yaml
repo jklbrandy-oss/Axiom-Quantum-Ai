@@ -93,3 +93,12 @@ services:
       #   sync: false
       # - key: DEXSCREENER_API_KEY  # never required, never sent
       #   sync: false
+      # DORMANT migration-list path (Phase 2). Leave unset: api.axiom.trade
+      # answers HTTP 425 on every path today, so the migrated feed is the pasted
+      # mint list (POST /api/new-listings/manual). Only set it after
+      # `node server/scripts/axiomProbe.js` shows a 200 JSON migration list.
+      # - key: AXIOM_MIGRATED_PATH
+      #   sync: false
+      # NOTE: tools/axiom-bridge (optional operator-side Playwright bridge) is
+      # NOT part of this build/start - it never runs on Render and is not
+      # installed by `npm install` (it is outside the npm workspaces).

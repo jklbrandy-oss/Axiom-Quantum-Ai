@@ -145,6 +145,17 @@ function safePath(configured, fallback) {
   }
 }
 
+// Dormant migration-list slot: an EMPTY value means the feature is off (nothing
+// is called, the slot stays ''), a set value still has to pass the read-only
+// guard. Nothing in this client ever requests it - only scripts/axiomProbe.js
+// does - so a bogus path can never turn into a live call on the trading host.
+function optionalPath(configured, fallback = '') {
+  const raw = String(configured ?? '').trim();
+  if (!raw) return { path: fallback, rejected: false, configured: false };
+  const resolved = safePath(raw, fallback);
+  return { path: resolved.path, rejected: resolved.rejected, configured: true };
+}
+
 export class AxiomDataClient {
   // Both tokens are private: nothing outside this class can read them.
   #accessToken = '';
@@ -166,7 +177,8 @@ export class AxiomDataClient {
     this.endpoint = redactUrl(this.baseUrl);
     const price = safePath(paths.price, FALLBACK_PRICE_PATH);
     const refresh = safePath(paths.refresh, FALLBACK_REFRESH_PATH);
-    this.paths = { price: price.path, refresh: refresh.path };
+    const migrated = optionalPath(paths.migrated, '');
+    this.paths = { price: price.path, refresh: refresh.path, migrated: migrated.path };
     this.refreshMs = Math.max(15_000, Number(refreshMs) || 30_000);
     this.timeoutMs = Math.max(2_000, Number(timeoutMs) || 8_000);
     this.getMints = typeof getMints === 'function' ? getMints : () => [];
@@ -187,6 +199,8 @@ export class AxiomDataClient {
       endpoint: this.endpoint,
       paths: { ...this.paths },
       pathRejected: price.rejected || refresh.rejected,
+      migratedPathConfigured: migrated.configured, // dormant slot: '' = disabled
+      migratedPathRejected: migrated.rejected,
       accessTokenConfigured: Boolean(this.#accessToken),
       refreshTokenConfigured: Boolean(this.#refreshToken),
       accessTokenExpiresAt: null,

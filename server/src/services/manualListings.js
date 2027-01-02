@@ -33,10 +33,19 @@ import { getListingCatalog, upsertManualListing, removeManualListing } from '../
 import { DEX_TOKEN_MINTS } from './dexScreenerProvider.js';
 import { logEvent } from '../core/activity.js';
 
-export const MAX_MANUAL_MINTS = 25; // per paste
-export const MAX_TRACKED_MANUAL = 40; // hard cap on stored/registered pasted coins
+export const MAX_MANUAL_MINTS = 100; // per paste (the Axiom "Migrated" column is long)
+export const MAX_TRACKED_MANUAL = 100; // hard cap on stored/registered pasted coins
 export const MIN_MANUAL_LIQUIDITY_USD = 1_000; // same floor as the listing symbol search
 const STORE_KEY = 'manualListings';
+// A coin pasted seconds after its migration can still be missing from DexScreener
+// (the pair is indexed a little later). Instead of dropping it, the mint is kept
+// on a PENDING list and retried with a backoff, so a freshly migrated coin lands
+// on the desk by itself. Nothing is added until a real, liquid pair resolves.
+const PENDING_KEY = 'manualPending';
+export const MAX_PENDING_MINTS = 100;
+export const PENDING_TTL_MS = 15 * 60_000; // give up after 15 minutes
+export const PENDING_MAX_ATTEMPTS = 6;
+const PENDING_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 240_000, 300_000];
 // Strict BASE58 boundaries on BOTH sides: an 88-char signature or a longer blob
 // must not be truncated into a fake 44-char "mint", and a base58 run sitting
 // inside a longer alphanumeric token (e.g. "SIMfake...", a mangled paste) is not
@@ -58,6 +67,92 @@ function readStored() {
 
 function writeStored(next) {
   setSetting(STORE_KEY, next);
+}
+
+// Pending re-resolve queue: mint -> { firstSeenAt, lastAttemptAt, attempts, reason }.
+// Persisted in the settings table so a restart (or a Render redeploy) resumes the
+// retries instead of forgetting a coin the operator pasted 2 minutes ago.
+function readPending() {
+  const stored = getSetting(PENDING_KEY, null);
+  return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+}
+
+function writePending(next) {
+  setSetting(PENDING_KEY, next);
+}
+
+function pendingWaitMs(attempts = 0) {
+  const index = Math.max(0, Math.min(PENDING_BACKOFF_MS.length - 1, Number(attempts) || 0));
+  return PENDING_BACKOFF_MS[index];
+}
+
+function queuePending({ mint, reason = null, now = Date.now() } = {}) {
+  if (!mint) return false;
+  const pending = readPending();
+  const existing = pending[mint];
+  if (!existing && Object.keys(pending).length >= MAX_PENDING_MINTS) return false;
+  pending[mint] = {
+    mint,
+    firstSeenAt: Number(existing?.firstSeenAt) || now,
+    lastAttemptAt: now,
+    attempts: Number(existing?.attempts) || 0,
+    reason: reason ?? existing?.reason ?? null,
+  };
+  writePending(pending);
+  return true;
+}
+
+// Why a resolved pair cannot be listed yet (null = usable).
+function resolutionProblem(pair) {
+  if (!pair) return 'no Solana pair on DexScreener (unlisted or still on the bonding curve)';
+  const liquidity = Number(pair.liquidity?.usd ?? 0) || 0;
+  if (liquidity < MIN_MANUAL_LIQUIDITY_USD) {
+    return `best pair ${pair.dexId ?? '?'} has $${Math.round(liquidity)} liquidity (min $${MIN_MANUAL_LIQUIDITY_USD}) - not migrated / no market yet`;
+  }
+  return null;
+}
+
+// Register one resolved mint (pair already fetched). Returns null on success or
+// the reason it stayed out of the catalog. Used by both the paste path and the
+// pending retry so a coin promoted from the queue goes through exactly the same
+// wire-up.
+function promoteResolved({ mint, pair, store, provider, now, added }) {
+  const problem = resolutionProblem(pair);
+  if (problem) return problem;
+  const liquidity = Number(pair.liquidity?.usd ?? 0) || 0;
+  const created = Number(pair.pairCreatedAt) || null;
+  const listedAt = created && created <= now ? created : now;
+  const symbol = nextListingSymbol(pair.baseToken?.symbol ?? pair.baseToken?.name ?? mint.slice(0, 6), provider);
+  const listing = upsertManualListing({
+    mint,
+    symbol,
+    name: pair.baseToken?.name ?? pair.baseToken?.symbol ?? symbol,
+    listedAt,
+    listedAtSource: created && created <= now ? 'pair' : 'added',
+    pair,
+    addedAt: now,
+  });
+  if (!listing) return 'listing could not be registered (symbol collision)';
+  if (typeof provider?.registerListing === 'function') provider.registerListing(listing);
+  primeManualListing({ listing, provider, pair });
+  store[mint] = storeEntry(listing, pair, now);
+  added.push({
+    mint,
+    symbol: listing.symbol,
+    name: listing.name,
+    dexId: pair.dexId ?? null,
+    pairAddress: pair.pairAddress ?? null,
+    priceUsd: Number(pair.priceUsd),
+    liquidityUsd: round2(liquidity),
+    volume24hUsd: round2(pair.volume?.h24 ?? 0),
+    pairCreatedAt: created,
+    listedAt,
+    listedAtSource: listing.listedAtSource,
+    ageMinutes: Math.round((now - listedAt) / 60_000),
+    live: true,
+    simulated: false,
+  });
+  return null;
 }
 
 // Pull Solana mint addresses out of whatever the operator pasted (a column of
@@ -189,6 +284,10 @@ export function restoreManualListings({ now = Date.now() } = {}) {
   return restored;
 }
 
+export function pendingManualCount() {
+  return Object.keys(readPending()).length;
+}
+
 export function manualListingState(now = Date.now()) {
   const stored = readStored();
   const catalog = getListingCatalog();
@@ -207,6 +306,20 @@ export function manualListingState(now = Date.now()) {
       inCatalog: catalog.some((l) => l.manual && l.mint === entry.mint),
     };
   });
+  const pending = Object.values(readPending())
+    .filter((entry) => entry?.mint)
+    .map((entry) => ({
+      mint: entry.mint,
+      attempts: Number(entry.attempts) || 0,
+      maxAttempts: PENDING_MAX_ATTEMPTS,
+      firstSeenAt: Number(entry.firstSeenAt) || null,
+      lastAttemptAt: Number(entry.lastAttemptAt) || null,
+      nextAttemptAt: (Number(entry.lastAttemptAt) || 0) + pendingWaitMs(Number(entry.attempts) || 0),
+      expiresAt: (Number(entry.firstSeenAt) || 0) + PENDING_TTL_MS,
+      expiresInMinutes: Math.max(0, Math.round(((Number(entry.firstSeenAt) || 0) + PENDING_TTL_MS - now) / 60_000)),
+      reason: entry.reason ?? null,
+    }))
+    .sort((a, b) => (a.firstSeenAt ?? 0) - (b.firstSeenAt ?? 0));
   return {
     count: listings.length,
     max: MAX_TRACKED_MANUAL,
@@ -214,22 +327,32 @@ export function manualListingState(now = Date.now()) {
     minLiquidityUsd: MIN_MANUAL_LIQUIDITY_USD,
     dataSource: 'dexscreener mint -> pair + Solana RPC (nothing simulated)',
     gate: 'automatic: on-chain risk gate + DeepSeek review, same as every other listing',
+    pending,
+    pendingMax: MAX_PENDING_MINTS,
+    pendingTtlMinutes: Math.round(PENDING_TTL_MS / 60_000),
     listings,
   };
 }
 
 // Paste -> validate -> resolve (DexScreener mint -> pair) -> register. Nothing is
 // invented: a mint that does not resolve to a real, liquid Solana pair is
-// returned as `unresolved` with the reason and never enters the catalog.
+// returned as `unresolved` with the reason, never enters the catalog, and is put
+// on the pending queue so a coin that is still being indexed gets retried for up
+// to PENDING_TTL_MS instead of being dropped.
 export async function addManualListings({ text = '', provider = null, now = Date.now() } = {}) {
   const { mints, rejected } = parseMintList(text);
-  const out = { ok: true, added: [], unresolved: [], duplicates: [], rejected, parsed: mints.length };
+  const out = { ok: true, added: [], unresolved: [], duplicates: [], rejected, pending: [], parsed: mints.length };
   if (!mints.length) return out;
   for (const mint of mints.slice(MAX_MANUAL_MINTS)) {
     out.rejected.push({ value: mint, reason: `over the ${MAX_MANUAL_MINTS}-mint paste cap` });
   }
   const stored = readStored();
-  const known = new Set([...Object.keys(stored), ...getListingCatalog().filter((l) => l.manual).map((l) => l.mint)]);
+  const queued = readPending();
+  const known = new Set([
+    ...Object.keys(stored),
+    ...Object.keys(queued),
+    ...getListingCatalog().filter((l) => l.manual).map((l) => l.mint),
+  ]);
   const fresh = [];
   for (const mint of mints.slice(0, MAX_MANUAL_MINTS)) (known.has(mint) ? out.duplicates : fresh).push(mint);
   if (!fresh.length) return out;
@@ -247,73 +370,143 @@ export async function addManualListings({ text = '', provider = null, now = Date
   const nextStored = { ...stored };
   for (const mint of wanted) {
     const pair = pairs.get(mint) ?? null;
-    if (!pair) {
-      out.unresolved.push({ mint, reason: 'no Solana pair on DexScreener (unlisted or still on the bonding curve)' });
-      continue;
-    }
-    const liquidity = Number(pair.liquidity?.usd ?? 0) || 0;
-    if (liquidity < MIN_MANUAL_LIQUIDITY_USD) {
-      out.unresolved.push({
+    const problem = promoteResolved({ mint, pair, store: nextStored, provider, now, added: out.added });
+    if (!problem) continue;
+    out.unresolved.push({ mint, reason: problem });
+    // Queued so a coin that is still being indexed is retried automatically
+    // instead of being dropped after one look.
+    if (queuePending({ mint, reason: problem, now })) {
+      out.pending.push({ mint, reason: problem, retryInSeconds: Math.round(pendingWaitMs(0) / 1000) });
+    } else {
+      // Queue is full: say so instead of implying a retry that will not happen.
+      out.unresolved[out.unresolved.length - 1] = {
         mint,
-        reason: `best pair ${pair.dexId ?? '?'} has $${Math.round(liquidity)} liquidity (min $${MIN_MANUAL_LIQUIDITY_USD}) - not migrated / no market yet`,
-      });
-      continue;
+        reason: `${problem} (retry queue full: ${MAX_PENDING_MINTS} mints - paste it again later)`,
+      };
     }
-    const created = Number(pair.pairCreatedAt) || null;
-    const listedAt = created && created <= now ? created : now;
-    const symbol = nextListingSymbol(pair.baseToken?.symbol ?? pair.baseToken?.name ?? mint.slice(0, 6), provider);
-    const listing = upsertManualListing({
-      mint,
-      symbol,
-      name: pair.baseToken?.name ?? pair.baseToken?.symbol ?? symbol,
-      listedAt,
-      listedAtSource: created && created <= now ? 'pair' : 'added',
-      pair,
-      addedAt: now,
-    });
-    if (!listing) {
-      out.unresolved.push({ mint, reason: 'listing could not be registered (symbol collision)' });
-      continue;
-    }
-    if (typeof provider.registerListing === 'function') provider.registerListing(listing);
-    primeManualListing({ listing, provider, pair });
-    nextStored[mint] = storeEntry(listing, pair, now);
-    out.added.push({
-      mint,
-      symbol: listing.symbol,
-      name: listing.name,
-      dexId: pair.dexId ?? null,
-      pairAddress: pair.pairAddress ?? null,
-      priceUsd: Number(pair.priceUsd),
-      liquidityUsd: round2(liquidity),
-      volume24hUsd: round2(pair.volume?.h24 ?? 0),
-      pairCreatedAt: created,
-      listedAt,
-      listedAtSource: listing.listedAtSource,
-      ageMinutes: Math.round((now - listedAt) / 60_000),
-      live: true,
-      simulated: false,
-    });
   }
   if (Object.keys(nextStored).length !== Object.keys(stored).length) writeStored(nextStored);
-  if (out.added.length) {
+  if (out.added.length || out.pending.length) {
     logEvent({
       level: 'info',
       category: 'desk',
-      message: `Migrated coins added from a pasted mint list: ${out.added.map((a) => `${a.symbol} (${a.dexId ?? '?'}, $${Math.round(a.liquidityUsd / 1000)}k)`).join(', ')} - resolved mint -> pair on DexScreener, launch metadata UNKNOWN, on-chain gate decides`,
-      meta: { added: out.added.length, unresolved: out.unresolved.length, duplicates: out.duplicates.length, simulated: false, paperOnly: true },
+      message:
+        (out.added.length
+          ? `Migrated coins added from a pasted mint list: ${out.added.map((a) => `${a.symbol} (${a.dexId ?? '?'}, $${Math.round(a.liquidityUsd / 1000)}k)`).join(', ')} - resolved mint -> pair on DexScreener, launch metadata UNKNOWN, on-chain gate decides`
+          : 'Pasted mint list: nothing resolved yet') +
+        (out.pending.length ? ` | ${out.pending.length} mint(s) queued for automatic retry (TTL ${Math.round(PENDING_TTL_MS / 60_000)}m)` : ''),
+      meta: {
+        added: out.added.length,
+        unresolved: out.unresolved.length,
+        queued: out.pending.length,
+        duplicates: out.duplicates.length,
+        simulated: false,
+        paperOnly: true,
+      },
+    });
+  }
+  return out;
+}
+
+// Re-ask DexScreener for the mints still waiting on the pending queue. Driven by
+// the desk tick (never by the request that pasted them): one in-flight resolve at
+// a time, exponential backoff, TTL + attempt cap, and the same room check as a
+// paste so a retry can never exceed MAX_TRACKED_MANUAL. A failed lookup keeps the
+// mint queued - nothing is invented or force-added.
+let retryBusy = false;
+export async function retryPendingManualListings({ provider = null, now = Date.now() } = {}) {
+  const out = { due: 0, added: [], stillPending: [], expired: [], skipped: null };
+  if (retryBusy) return { ...out, skipped: 'busy' };
+  const pending = readPending();
+  const mints = Object.keys(pending);
+  if (!mints.length) return out;
+  const nextPending = { ...pending };
+  const due = [];
+  for (const mint of mints) {
+    const entry = pending[mint] ?? {};
+    const firstSeenAt = Number(entry.firstSeenAt) || now;
+    const attempts = Number(entry.attempts) || 0;
+    if (now - firstSeenAt > PENDING_TTL_MS || attempts >= PENDING_MAX_ATTEMPTS) {
+      delete nextPending[mint];
+      out.expired.push(mint);
+      continue;
+    }
+    if (now - (Number(entry.lastAttemptAt) || 0) < pendingWaitMs(attempts)) continue;
+    due.push(mint);
+  }
+  const pruned = Object.keys(nextPending).length !== mints.length;
+  if (!due.length) {
+    if (pruned) writePending(nextPending);
+    return out;
+  }
+  if (!provider || typeof provider.resolveListingMints !== 'function') {
+    if (pruned) writePending(nextPending);
+    return { ...out, stillPending: [...due], skipped: 'no-provider' };
+  }
+  const stored = readStored();
+  const known = new Set([...Object.keys(stored), ...getListingCatalog().filter((l) => l.manual).map((l) => l.mint)]);
+  const room = Math.max(0, MAX_TRACKED_MANUAL - known.size);
+  const wanted = due.slice(0, room);
+  for (const mint of due.slice(room)) out.expired.push(mint); // no room: stop retrying instead of looping
+  out.due = wanted.length;
+  if (!wanted.length) {
+    writePending(nextPending);
+    return out;
+  }
+  retryBusy = true;
+  try {
+    const pairs = await provider.resolveListingMints(wanted);
+    const nextStored = { ...stored };
+    for (const mint of wanted) {
+      const pair = pairs.get(mint) ?? null;
+      const problem = promoteResolved({ mint, pair, store: nextStored, provider, now, added: out.added });
+      if (!problem) {
+        delete nextPending[mint];
+        continue;
+      }
+      const entry = nextPending[mint] ?? { mint, firstSeenAt: now, attempts: 0 };
+      const attempts = (Number(entry.attempts) || 0) + 1;
+      if (attempts >= PENDING_MAX_ATTEMPTS) {
+        delete nextPending[mint];
+        out.expired.push(mint);
+        continue;
+      }
+      nextPending[mint] = { ...entry, mint, attempts, lastAttemptAt: now, reason: problem };
+      out.stillPending.push(mint);
+    }
+    if (Object.keys(nextStored).length !== Object.keys(stored).length) writeStored(nextStored);
+    writePending(nextPending);
+  } finally {
+    retryBusy = false;
+  }
+  if (out.added.length || out.expired.length) {
+    logEvent({
+      level: 'info',
+      category: 'desk',
+      message:
+        `Migrated retry pass: ${out.added.length} resolved` +
+        (out.added.length ? ` (${out.added.map((a) => `${a.symbol} ${a.dexId ?? '?'}`).join(', ')})` : '') +
+        `, ${out.stillPending.length} still waiting, ${out.expired.length} dropped (TTL/attempt cap)`,
+      meta: { added: out.added.length, stillPending: out.stillPending.length, expired: out.expired.length, simulated: false, paperOnly: true },
     });
   }
   return out;
 }
 
 // Explicit removal of a pasted coin (the only manual action in this feature).
+// Also clears a mint that is only sitting on the pending queue.
 export function removeManualListingByMint({ mint, provider = null } = {}) {
   if (!mint) return null;
   const stored = readStored();
   const entry = stored[mint] ?? null;
   const gone = removeManualListing(mint);
-  if (!gone && !entry) return null;
+  const pending = readPending();
+  const wasPending = Boolean(pending[mint]);
+  if (wasPending) {
+    delete pending[mint];
+    writePending(pending);
+  }
+  if (!gone && !entry && !wasPending) return null;
   if (entry) {
     delete stored[mint];
     writeStored(stored);
@@ -328,8 +521,8 @@ export function removeManualListingByMint({ mint, provider = null } = {}) {
   logEvent({
     level: 'info',
     category: 'desk',
-    message: `Pasted migrated coin removed: ${symbol ?? mint}`,
-    meta: { mint, symbol, simulated: false },
+    message: `Pasted migrated coin removed: ${symbol ?? mint}${wasPending && !entry ? ' (pending retry)' : ''}`,
+    meta: { mint, symbol, pending: wasPending, simulated: false },
   });
-  return { mint, symbol, removed: true };
+  return { mint, symbol, removed: true, pending: wasPending };
 }

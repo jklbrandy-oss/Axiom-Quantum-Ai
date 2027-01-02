@@ -29,10 +29,12 @@ router.get(
 // ---------------------------------------------------------------------------
 // Axiom.trade exposes no usable migration API from this host (api.axiom.trade:
 // HTTP 425 on every path, with or without our token; axiom.trade/pulse: 403 for
-// non-browser clients), so the operator pastes the mint addresses and AXIOM
-// resolves each one with DexScreener (mint -> pair) + Solana RPC. Nothing is
-// simulated and there is NO approval step: the on-chain risk gate (FAIL / UNKNOWN
-// = skip) and the DeepSeek review decide, exactly like every other listing.
+// non-browser clients), so the mint list is POSTed here - by the operator, or by
+// the optional operator-side tools/axiom-bridge - and AXIOM resolves each mint
+// with DexScreener (mint -> pair) + Solana RPC. Nothing is simulated and there is
+// NO approval step: the on-chain risk gate (FAIL / UNKNOWN = skip) and the
+// DeepSeek review decide, exactly like every other listing. Mints that do not
+// resolve yet are queued (`pending`) and retried by the desk tick.
 // Registered BEFORE /new-listings/:symbol so "manual" is not read as a ticker.
 router.get(
   '/new-listings/manual',

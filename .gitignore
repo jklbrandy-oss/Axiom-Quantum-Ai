@@ -3,6 +3,10 @@ dist/
 .env
 .env.local
 *.log
+# Operator-side Axiom bridge (tools/axiom-bridge): its own deps + the persistent
+# Chromium profile that holds the operator's Axiom.trade session. Never committed.
+tools/axiom-bridge/node_modules/
+tools/axiom-bridge/.profile/
 # Runtime SQLite state only (repo-root /data). Anchored with a leading slash so
 # it does NOT swallow source folders such as server/src/data/.
 /data/

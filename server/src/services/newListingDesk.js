@@ -54,13 +54,27 @@ import {
 } from './settings.js';
 import { canOpenPosition, tpLadder } from './riskManager.js';
 import { cachedOnChainRisk, primeOnChainRisk, onChainRules, resetOnChainRiskForTests } from './onChainRisk.js';
-import { restoreManualListings, primeManualListing, removeManualListingByMint } from './manualListings.js';
+import { restoreManualListings, primeManualListing, removeManualListingByMint, retryPendingManualListings, pendingManualCount } from './manualListings.js';
 import * as paper from './paperTrading.js';
 import { feedGate, noteFeedGateShadow } from './feedQuality.js';
 
 const KEEP_DECISIONS = 80;
-const MAX_CATALOG = 34;
+// Catalog budget is SPLIT so pasted/migrated coins can never be crowded out by
+// simulated launches (and vice versa): the simulated side keeps its old ceiling,
+// the manual side gets a reserved allowance sized to MAX_TRACKED_MANUAL (100).
+const MAX_SIMULATED_CATALOG = 34;
+const MAX_MANUAL_CATALOG = 100;
+const MAX_CATALOG = MAX_SIMULATED_CATALOG + MAX_MANUAL_CATALOG;
 const LISTINGS_KEY = 'deskListings'; // persisted { symbol: { listedAt, index? } } - ages survive restarts
+
+// The catalog budgets, exported for the API/UI/smoke (read-only view).
+export function catalogLimits() {
+  return {
+    maxSimulated: MAX_SIMULATED_CATALOG,
+    maxManual: MAX_MANUAL_CATALOG, // reserved for pasted / migrated coins
+    maxCatalog: MAX_CATALOG,
+  };
+}
 
 const state = {
   bootstrapped: false,
@@ -276,39 +290,47 @@ function maybeSpawnListing({ provider, deskCfg, now }) {
     state.lastSpawnAt = now;
     return null;
   }
-  // Prune the oldest expired spawned listings if the catalog is near capacity.
-  if (catalog.length >= MAX_CATALOG) {
-    const expired = catalog
-      .filter((l) => l.spawned && now - l.listedAt > trackMs)
-      .sort((a, b) => a.listedAt - b.listedAt);
-    // Pasted coins are only trimmed AFTER every expired simulated listing, and
-    // their stored entry goes too (otherwise they would return on the next boot).
-    const expiredManual = catalog
-      .filter((l) => l.manual && now - l.listedAt > trackMs)
-      .sort((a, b) => a.listedAt - b.listedAt);
-    expired.push(...expiredManual);
-    let pruned = false;
-    while (catalog.length >= MAX_CATALOG && expired.length) {
-      const victim = expired.shift();
-      if (victim.manual) {
-        removeManualListingByMint({ mint: victim.mint, provider });
-        pruned = true;
-        state.aiCache.delete(victim.symbol);
-        state.pending.delete(victim.symbol);
-        state.lastStatus.delete(victim.symbol);
-        continue;
-      }
+  // Prune expired listings inside EACH budget separately: simulated launches can
+  // only evict expired simulated listings, pasted coins only expired pasted ones.
+  // That is what reserves the manual allowance (MAX_MANUAL_CATALOG) - a busy
+  // simulated cadence can no longer push a pasted/migrated coin out.
+  let pruned = false;
+  const drop = (victim) => {
+    if (victim.manual) {
+      // the stored entry goes too (otherwise it would return on the next boot)
+      removeManualListingByMint({ mint: victim.mint, provider });
+    } else {
       const idx = catalog.indexOf(victim);
       if (idx >= 0) catalog.splice(idx, 1);
-      pruned = true;
       const providerSeries = provider?.listingSeries;
       if (providerSeries && typeof providerSeries.delete === 'function') providerSeries.delete(victim.symbol);
-      state.aiCache.delete(victim.symbol);
-      state.pending.delete(victim.symbol);
-      state.lastStatus.delete(victim.symbol);
     }
-    if (pruned) persistListings();
+    pruned = true;
+    state.aiCache.delete(victim.symbol);
+    state.pending.delete(victim.symbol);
+    state.lastStatus.delete(victim.symbol);
+  };
+  const simulated = catalog.filter((l) => !l.manual);
+  const manual = catalog.filter((l) => l.manual);
+  if (simulated.length >= MAX_SIMULATED_CATALOG) {
+    const expiredSimulated = simulated.filter((l) => now - l.listedAt > trackMs).sort((a, b) => a.listedAt - b.listedAt);
+    let count = simulated.length;
+    for (const victim of expiredSimulated) {
+      if (count < MAX_SIMULATED_CATALOG) break;
+      drop(victim);
+      count -= 1;
+    }
   }
+  if (manual.length >= MAX_MANUAL_CATALOG) {
+    const expiredManual = manual.filter((l) => now - l.listedAt > trackMs).sort((a, b) => a.listedAt - b.listedAt);
+    let count = manual.length;
+    for (const victim of expiredManual) {
+      if (count < MAX_MANUAL_CATALOG) break;
+      drop(victim);
+      count -= 1;
+    }
+  }
+  if (pruned) persistListings();
   const listing = spawnListing(now);
   state.lastSpawnAt = now;
   if (!listing) return null;
@@ -649,6 +671,12 @@ export async function deskTick({ provider, now = Date.now() } = {}) {
     const bandEndMs = band.maxMinutes * 60_000;
 
     maybeSpawnListing({ provider, deskCfg: configs.desk, now });
+
+    // Retry the mints a paste could not resolve yet (a coin indexed by DexScreener
+    // a minute after its migration). Fire-and-forget: the retry guards its own
+    // concurrency, backs off exponentially and drops entries after the TTL, so a
+    // slow DexScreener answer can never stall the desk tick.
+    void retryPendingManualListings({ provider, now }).catch(() => {});
 
     // On-chain risk (migrated coins): warm the verdict cache BEFORE the gate
     // ladder reads it. Band-filtered (plus open positions) so the desk spends no
@@ -1171,6 +1199,7 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
     dataSource: provider?.dataSource ?? 'simulated',
     marketData: typeof provider?.getStatus === 'function' ? provider.getStatus() : null,
     safety: { paperOnly: true, liveTradingSupported: false, tradingMode: 'paper' },
+    catalog: catalogLimits(), // { maxSimulated: 34, maxManual: 100, maxCatalog: 134 }
     window: {
       hours: band.centerMinutes / 60, // band centre (kept for API/UI compatibility)
       entry: {
@@ -1297,6 +1326,8 @@ export function getDeskState({ provider = null, now = Date.now() } = {}) {
       exits: state.exitCount,
       spawns: state.spawnCount,
       restoredListings: state.restoredListings,
+      manualTracked: rows.filter((r) => r.manual).length,
+      manualPending: pendingManualCount(), // pasted mints still waiting for a DexScreener pair
       aiReviews: approvalStats.total,
       aiCache: {
         hits: state.aiCacheHits,

@@ -1,0 +1,19 @@
+{
+  "name": "axiom-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Operator-side Playwright bridge: reads the Axiom.trade Pulse Migrated list in a real browser and POSTs the mint addresses to AXIOM QUANTUM AI's pasted-mint endpoint. Runs on the operator machine only - never installed or run by the Render service.",
+  "type": "module",
+  "main": "bridge.mjs",
+  "scripts": {
+    "start": "node bridge.mjs",
+    "dry": "node bridge.mjs --dry-run --once",
+    "install-browser": "playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

@@ -209,25 +209,29 @@ export default function NewListingsPage() {
             <Badge tone="cyan">mint → DexScreener pair</Badge>
             <Badge tone="green">automatic gate</Badge>
             <Badge tone="muted">
-              {manual.count ?? 0}/{manual.max ?? 40} pasted
+              {manual.count ?? 0}/{manual.max ?? 100} pasted
             </Badge>
+            {(manual.pending ?? []).length ? <Badge tone="amber">{manual.pending.length} queued retry</Badge> : null}
           </>
         }
       >
         <div className="dim small" style={{ maxWidth: 980 }}>
           Axiom.trade has no usable migration API from this host (api.axiom.trade answers HTTP 425 on every path, axiom.trade/pulse 403
-          to non-browser clients), so the mints you paste from its <strong>Migrated</strong> column are resolved by DexScreener
-          (mint → pair) + Solana RPC. Nothing is simulated: price, liquidity, volume and the listing age (pool creation = migration time,
-          feeding the same 4h band) are real; sell tax, LP lock, blacklist and holder counts stay <strong>UNKNOWN</strong>. Entry is
-          decided automatically by the on-chain risk gate (FAIL or UNKNOWN = skip) and the DeepSeek review - exactly like every other
-          listing, with no approval step.
+          to non-browser clients), so the <strong>Migrated</strong> mint list is the discovery channel: paste it here - or let the
+          optional operator-side <span className="mono">tools/axiom-bridge</span> POST the same list - and every mint is resolved by
+          DexScreener (mint → pair) + Solana RPC. Nothing is simulated: price, liquidity, volume and the listing age (pool creation =
+          migration time, feeding the same 4h band) are real; sell tax, LP lock, blacklist and holder counts stay{' '}
+          <strong>UNKNOWN</strong>. A mint that has no real, liquid pair <em>yet</em> (freshly migrated, still being indexed) is queued
+          and retried automatically for {manual.pendingTtlMinutes ?? 15} minutes instead of being dropped. Entry is decided automatically
+          by the on-chain risk gate (FAIL or UNKNOWN = skip) and the DeepSeek review - exactly like every other listing, with no approval
+          step.
         </div>
         <textarea
           className="input"
           rows={4}
           value={pasteText}
           onChange={(e) => setPasteText(e.target.value)}
-          placeholder="Paste Solana mint addresses - one per line, a whole table column, or comma separated (up to 25 per paste)"
+          placeholder={`Paste Solana mint addresses - one per line, a whole table column, or comma separated (up to ${manual.maxPerPaste ?? 100} per paste)`}
           style={{ width: '100%', fontFamily: 'monospace', marginTop: 8 }}
         />
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 8 }}>
@@ -235,7 +239,8 @@ export default function NewListingsPage() {
             {busy === 'paste' ? 'Resolving...' : 'Add migrated coins'}
           </button>
           <span className="dim small">
-            min pool liquidity ${fmtCompact(manual.minLiquidityUsd ?? 1000)} · nothing is added without a real, liquid Solana pair
+            min pool liquidity ${fmtCompact(manual.minLiquidityUsd ?? 1000)} · nothing is added without a real, liquid Solana pair ·
+            up to {manual.maxPerPaste ?? 100} mints per paste, {manual.max ?? 100} tracked
           </span>
         </div>
         {pasteResult ? (
@@ -243,6 +248,7 @@ export default function NewListingsPage() {
             <div>
               <Badge tone="green">added {pasteResult.added?.length ?? 0}</Badge>{' '}
               <Badge tone="amber">unresolved {pasteResult.unresolved?.length ?? 0}</Badge>{' '}
+              <Badge tone="amber">queued {pasteResult.pending?.length ?? 0}</Badge>{' '}
               <Badge tone="muted">duplicates {pasteResult.duplicates?.length ?? 0}</Badge>{' '}
               <Badge tone="muted">rejected {pasteResult.rejected?.length ?? 0}</Badge>
             </div>
@@ -257,9 +263,37 @@ export default function NewListingsPage() {
                 ! {String(u.mint).slice(0, 6)}…{String(u.mint).slice(-4)} - {u.reason}
               </div>
             ))}
+            {(pasteResult.pending ?? []).map((p: any) => (
+              <div key={p.mint} className="mono dim small">
+                ~ {String(p.mint).slice(0, 6)}…{String(p.mint).slice(-4)} - queued, next try in {p.retryInSeconds ?? 15}s
+              </div>
+            ))}
             {(pasteResult.rejected ?? []).map((r: any, i: number) => (
               <div key={`${r.value}-${i}`} className="mono dim small">
                 × {String(r.value ?? '').slice(0, 24)} - {r.reason}
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {(manual.pending ?? []).length ? (
+          <div style={{ marginTop: 10 }}>
+            <div className="small" style={{ marginBottom: 4 }}>
+              <Badge tone="amber">pending retry {manual.pending.length}</Badge>{' '}
+              <span className="dim small">
+                pasted mints with no liquid pair yet - retried automatically, dropped after {manual.pendingTtlMinutes ?? 15}m
+              </span>
+            </div>
+            {(manual.pending ?? []).map((p: any) => (
+              <div key={p.mint} className="mono dim small" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <span title={p.mint}>
+                  ~ {String(p.mint).slice(0, 6)}…{String(p.mint).slice(-4)}
+                </span>
+                <span>
+                  attempt {p.attempts ?? 0}/{p.maxAttempts ?? 6} · {p.expiresInMinutes ?? 0}m left
+                </span>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busy === p.mint} onClick={() => void removeMint(p.mint)}>
+                  drop
+                </button>
               </div>
             ))}
           </div>

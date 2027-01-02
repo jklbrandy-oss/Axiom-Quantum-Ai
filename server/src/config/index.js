@@ -186,6 +186,12 @@ export const config = {
     paths: {
       price: process.env.AXIOM_PRICE_PATH || '/price',
       refresh: process.env.AXIOM_REFRESH_PATH || '/auth/refresh',
+      // DORMANT migration-list slot (Phase 2). Empty = disabled. It is validated
+      // by assertReadOnlyPath() like every other Axiom path and is only used by
+      // scripts/axiomProbe.js - the desk does not read it until a probe actually
+      // returns a 200 JSON migration list (api.axiom.trade currently answers 425
+      // on every path, so the field stays empty and the pasted list is the feed).
+      migrated: process.env.AXIOM_MIGRATED_PATH || '',
     },
     refreshMs: Math.max(15000, toInt(process.env.AXIOM_DATA_REFRESH_MS, 30000)),
     timeoutMs: Math.max(2000, toInt(process.env.AXIOM_DATA_TIMEOUT_MS, 8000)),

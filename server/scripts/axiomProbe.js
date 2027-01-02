@@ -30,7 +30,9 @@ const refresh = String(process.env.AXIOM_REFRESH_TOKEN ?? '').trim();
 const exp = decodeJwtExp(access);
 
 const describeToken = (value) => (value ? `present (len ${value.length})` : 'missing');
-console.log('axiom-data probe (read-only, prices only)');
+const hasToken = Boolean(access);
+const migratedConfigured = String(process.env.AXIOM_MIGRATED_PATH || '').trim();
+console.log('axiom-data probe (read-only, prices only + dormant migration slot)');
 console.log(`  base url     : ${baseUrl}`);
 console.log(
   `  access token : ${describeToken(access)}${
@@ -40,9 +42,9 @@ console.log(
 console.log(`  refresh token: ${describeToken(refresh)}`);
 console.log(`  price path   : ${pricePath}`);
 console.log(`  refresh path : ${refreshPath}`);
-if (!access) {
-  console.log('\nNo AXIOM_ACCESS_TOKEN -> the adapter stays disabled (fallback: dexscreener).');
-  process.exit(1);
+console.log(`  migrated path: ${migratedConfigured || '(unset - dormant slot disabled)'}`);
+if (!hasToken) {
+  console.log('\nNo AXIOM_ACCESS_TOKEN -> the price adapter stays disabled (fallback: dexscreener).');
 }
 
 const sampleMints = [
@@ -100,8 +102,28 @@ const candidates = [
 let anyOk = false;
 let sawUnauthorized = false;
 
-console.log('\nGET candidates');
-for (const candidate of candidates) {
+if (hasToken) {
+  console.log('\nGET price candidates');
+  for (const candidate of candidates) {
+    const res = await readJson(candidate);
+    const keys = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? Object.keys(res.json).slice(0, 8).join(',') : '';
+    const first = Array.isArray(res.json) ? res.json[0] : null;
+    const quotes = res.json ? normalizeAxiomPrices(res.json, Date.now()).size : 0;
+    if (res.status === 200 && quotes > 0) anyOk = true;
+    if (res.status === 401 || res.status === 403) sawUnauthorized = true;
+    console.log(
+      `  ${candidate} -> ${res.status || 'error'} ${res.contentType}` +
+        (keys ? ` | keys: ${keys}` : '') +
+        (first ? ` | first item keys: ${Object.keys(first).slice(0, 10).join(',')}` : '') +
+        ` | normalised quotes: ${quotes}` +
+        (res.json ? '' : ` | body: ${scrub(res.text).slice(0, 80)}`)
+    );
+  }
+} else {
+  console.log('\n(price candidates skipped - no token)');
+}
+
+if (hasToken && sawUnauthorized && refresh) {
   const res = await readJson(candidate);
   const keys = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? Object.keys(res.json).slice(0, 8).join(',') : '';
   const first = Array.isArray(res.json) ? res.json[0] : null;
@@ -136,4 +158,77 @@ console.log(
     ? '\naxiom-data: at least one read-only price endpoint answered.'
     : '\naxiom-data: no read-only price endpoint answered -> adapter stays on fallback (dexscreener + solana-rpc).'
 );
-process.exit(anyOk ? 0 : 1);
+
+// --- dormant migration-list probe -------------------------------------------
+// Axiom.trade has no usable migration endpoint from this host (api.axiom.trade
+// answers HTTP 425 on every path, with or without our token; axiom.trade/pulse
+// is behind a Cloudflare challenge), so this section only REPORTS status and
+// shape. AXIOM_MIGRATED_PATH (and the adapter's dormant slot) stays empty until
+// one of these answers 200 with a JSON list of mints - only then is there
+// anything to wire. Shape only: a mint COUNT is printed, never the mint list.
+const MINT_LIKE = /(?<![0-9A-Za-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![0-9A-Za-z])/g;
+const countMints = (json) => {
+  const seen = new Set();
+  const walk = (node, depth) => {
+    if (depth > 6 || node == null) return;
+    if (typeof node === 'string') {
+      for (const mint of node.match(MINT_LIKE) ?? []) seen.add(mint);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 200)) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node === 'object') for (const value of Object.values(node)) walk(value, depth + 1);
+  };
+  walk(json, 0);
+  return seen.size;
+};
+const itemCount = (json) => {
+  if (Array.isArray(json)) return json.length;
+  if (!json || typeof json !== 'object') return null;
+  for (const key of ['data', 'items', 'tokens', 'result', 'migrations', 'pairs', 'rows', 'list']) {
+    const value = json[key];
+    if (Array.isArray(value)) return value.length;
+    if (value && typeof value === 'object') {
+      for (const inner of ['items', 'tokens', 'rows', 'list']) {
+        if (Array.isArray(value[inner])) return value[inner].length;
+      }
+    }
+  }
+  return null;
+};
+
+const migratedCandidates = [...new Set([migratedConfigured, '/migrated', '/migrations', '/pulse/migrated', '/tokens/migrated', '/latest-migrations'].filter(Boolean))];
+let migratedOk = false;
+console.log('\nMigrated-list candidates (read-only GET, shape only, nothing wired)');
+for (const candidate of migratedCandidates) {
+  let safe = '';
+  try {
+    safe = assertReadOnlyPath(candidate);
+  } catch (error) {
+    console.log(`  ${candidate} -> REFUSED by the read-only guard (${error.message})`);
+    continue;
+  }
+  const res = await readJson(safe);
+  const json = res.json;
+  const keys = json && typeof json === 'object' && !Array.isArray(json) ? Object.keys(json).slice(0, 8).join(',') : '';
+  const first = Array.isArray(json) ? json[0] : null;
+  const items = json ? itemCount(json) : null;
+  const mints = json ? countMints(json) : 0;
+  if (res.status === 200 && json && mints > 0) migratedOk = true;
+  console.log(
+    `  ${safe} -> ${res.status || 'error'} ${res.contentType}` +
+      (keys ? ` | keys: ${keys}` : '') +
+      (first ? ` | first item keys: ${Object.keys(first).slice(0, 10).join(',')}` : '') +
+      ` | items: ${items ?? 'n/a'} | mint-like addresses: ${mints}` +
+      (json ? '' : ` | body: ${scrub(res.text).slice(0, 80)}`)
+  );
+}
+
+console.log(
+  `\naxiom-data: price ${anyOk ? 'OK' : 'fallback'} | migrated-list ${
+    migratedOk ? 'OK (a path answered 200 with mints - safe to wire next)' : 'unavailable -> AXIOM_MIGRATED_PATH stays dormant, the pasted mint list is the feed'
+  }`
+);
+process.exit(anyOk || migratedOk ? 0 : 1);
